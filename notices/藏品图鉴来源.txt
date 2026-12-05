@@ -1,0 +1,3 @@
+藏品图标属于绝区零的游戏美术资源。gold-icons.npz 保存用于本地画面比对的缩略参考图，条目标识与 auction-data-3.4.json 对应。
+参考页 https://ghost.mwb.moe/zh-CN/zenless/item/4340203
+其他条目沿用相同路径中的图鉴数字 ID。匹配使用参考图像，价格来自项目本地版本的图鉴。

@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+.venv/
+build/
+dist/
+*.sqlite3*
+上局结算.json
+终拍暂存.json
+外观.json

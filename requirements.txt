@@ -1,0 +1,6 @@
+numpy==2.5.5
+opencv-python==5.1.0.95
+onnxruntime==1.32.0
+highspy==1.16.1
+windows-capture==2.0.1
+pyinstaller==6.22.3
