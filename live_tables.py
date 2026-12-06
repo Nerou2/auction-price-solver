@@ -149,6 +149,45 @@ class OfferComparison(tk.Frame):
                 cell.grid(row=i,column=j,sticky='nsew')
 
 
+class RedCaseTable(tk.Frame):
+    """A fixed row per red-count scenario, shared by the panel and the dock."""
+    def __init__(self,parent):
+        super().__init__(parent,bg=hud.PANEL)
+        self.cells=[]
+        for row in range(4):
+            line=[]
+            for col in range(3):
+                numeric=row>0 and col>0
+                cell=tk.Label(self,bg=hud.PANEL,fg=hud.MUTED if row==0 else hud.TEXT,
+                              font=(hud.NUM if numeric else hud.UI,9),anchor='w' if col==0 else 'e',bd=0)
+                cell.grid(row=row,column=col,sticky='ew',padx=4)
+                line.append(cell)
+            self.cells.append(line)
+        self.columnconfigure(1,weight=1)
+        self.columnconfigure(2,weight=1)
+
+    def show(self,cases,settled):
+        if not cases:
+            self.pack_forget()
+            return
+        for j,title in enumerate(('红数','拍前期望' if settled else '预测期望','实价差')):
+            self.cells[0][j].configure(text=title)
+        for row,(n,value,kind,delta) in enumerate(cases,1):
+            price=kind if value is None else f'{value:,}'
+            if kind=='粗估' and value is not None:price+=' · 粗估'
+            for j,text in enumerate((f'{n} 红',price,'—' if delta is None else f'{delta:+,}')):
+                cell=self.cells[row][j]
+                cell.configure(text=text,fg=hud.MUTED if value is None else hud.TEXT)
+                cell.grid()
+        for line in self.cells[len(cases)+1:]:
+            for cell in line:cell.grid_remove()
+        for line in self.cells[:len(cases)+1]:
+            if settled:line[2].grid()
+            else:line[2].grid_remove()
+        self.columnconfigure(2,weight=int(settled))
+        self.pack(fill='x',pady=2)
+
+
 class LiveTables(tk.Frame):
     def __init__(self,parent,bg,titles=('品质','品类','均价','在售')):
         super().__init__(parent,bg=bg)

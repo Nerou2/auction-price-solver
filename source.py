@@ -50,13 +50,47 @@ def client_frame(hwnd,frame):
 class GameSource:
     def __init__(self,minimum_update_interval=110):
         self.minimum_update_interval=minimum_update_interval
+        self.sample_period=0.
+        self._capture_options = dict(cursor_capture=False, draw_border=False,
+                                     minimum_update_interval=minimum_update_interval)
+        if os.environ.get('AUCTION_CAPTURE_SYSTEM_DEFAULTS')=='1':
+            self._capture_options=dict.fromkeys(self._capture_options)
         self.control=None;self.window=None;self.latest=None;self.stamp=0;self.lock=threading.Lock();self.generation=0
+    def set_sample_period(self,seconds):
+        if seconds==self.sample_period:return
+        self.sample_period=seconds
+        if self._capture_options['minimum_update_interval'] is not None:
+            self._capture_options['minimum_update_interval']=max(self.minimum_update_interval,round(seconds*1000))
+            self.close()
+
     def attach(self,hwnd):
-        self.close();self.window=hwnd;generation=self.generation
-        cap=WindowsCapture(window_hwnd=hwnd,cursor_capture=False,draw_border=False,minimum_update_interval=self.minimum_update_interval)
+        self.close()
+        unsupported_options = {
+            'toggling the capture border is not supported': 'draw_border',
+            'toggling cursor capture is not supported': 'cursor_capture',
+            'setting a minimum update interval is not supported': 'minimum_update_interval',
+        }
+        while True:
+            self.window = hwnd
+            try:
+                self.control = self._start_capture(hwnd)
+                return
+            except Exception as error:
+                self.close()
+                message = str(error).lower()
+                option = next((key for text, key in unsupported_options.items() if text in message), None)
+                if option is None or self._capture_options[option] is None:
+                    raise
+                # None leaves this setting to Windows. Remember it across reconnects.
+                self._capture_options[option] = None
+
+    def _start_capture(self,hwnd):
+        generation=self.generation
+        cap=WindowsCapture(window_hwnd=hwnd, **self._capture_options)
         @cap.event
         def on_frame_arrived(frame,control):
-            if generation!=self.generation:return
+            now=time.monotonic()
+            if generation!=self.generation or now-self.stamp<self.sample_period*.95:return
             client=client_frame(hwnd,frame.frame_buffer)
             if client is None or min(client.shape[:2])<180:return
             image=normalize(client)
@@ -65,7 +99,7 @@ class GameSource:
         @cap.event
         def on_closed():
             if generation==self.generation:self.window=None
-        self.control=cap.start_free_threaded()
+        return cap.start_free_threaded()
     def read(self):
         with self.lock:return self.latest,self.stamp
     def close(self):

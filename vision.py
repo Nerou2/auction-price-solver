@@ -390,7 +390,15 @@ class Vision:
     def seat_names(self,im):
         if self.own_only:return self.evidence.players(im,seats=1)+['']*3
         return list(self.manual_roles) if self.manual_roles is not None else self.evidence.players(im)
-    def inspect(self,im,on_clue=None):
+    def read_final_bid(self,im,result):
+        result['final']=self.evidence.own_final(im)
+        wallet=im[64:90,1040:1136]
+        balances=[number(self.reader,roi) for roi in (wallet,cv2.resize(wallet,None,fx=2,fy=2,interpolation=cv2.INTER_CUBIC))]
+        result['wallet']=min((v for v in balances if v is not None),default=None)
+        result['spent']=after_coin(self.reader,im,929,148,1130,178,retry=True)
+        return result
+
+    def inspect(self,im,on_clue=None,*,saved_board=False,final_locked=False):
         a=self.assets
         labels=self.evidence.extra
         receipt_screen=(score(im,labels['settlement'],305,338)>.89 and np.std(im[338:359,305:389])>22
@@ -434,6 +442,9 @@ class Vision:
                         roles=['']*4,offers=[],fee=None,wallet=None,final={})
         header=score(im,a['header'],410,130)>.76 and np.std(im[130:150,410:485])>np.std(a['header'])*.48
         official=score(im,self.evidence.extra['finalTitle'],486,70)>.89 or score(im,self.evidence.extra['finalStage'],701,70)>.90
+        if self.own_only and saved_board and official:
+            return self.read_final_bid(im,dict(stage='最终拍卖',turn=0,rows=None,marks=None,
+                                               reference=None,stats=[],text=[],offers=[],fee=None))
         if not header and not official:
             if self.evidence.is_lobby(im):return dict(stage='选场')
             roles=self.evidence.role_dialog(im,read_names=self.manual_roles is None)
@@ -443,6 +454,14 @@ class Vision:
         stage=stages[int(np.argmax(phases))] if max(phases)>.70 else '竞拍界面'
         rounds=[score(im,a['r'+str(i)],491,69) for i in range(1,5)]
         turn=int(np.argmax(rounds))+1 if max(rounds)>.83 else 0
+        if final_locked and not (turn and stage in stages):
+            # Stickers and open drawers can hide the title. Only read prices
+            # when the bid controls themselves identify the final auction.
+            bottom=self.reader.read(im[684:726,815:966])[0]
+            if '最低出价' in bottom or '确认出价' in bottom:
+                return self.read_final_bid(im,dict(stage='最终拍卖',turn=0,marks=None,rows=None,
+                                                   reference=None,stats=[],text=[],offers=[],fee=None))
+            return None
         panel=float(cv2.matchTemplate(im[149:177,853:1030],a['spentHeader'],cv2.TM_CCOEFF_NORMED).max())>.75
         counter=None
         if self.own_only and not official and (not panel or not header) and stage in ('线索购买','竞拍界面'):
@@ -511,12 +530,7 @@ class Vision:
                 result['stage']='最终拍卖'
                 result['turn']=0
                 if self.own_only:
-                    result['final']=self.evidence.own_final(im)
-                    wallet=im[64:90,1040:1136]
-                    balances=[number(self.reader,roi) for roi in (wallet,cv2.resize(wallet,None,fx=2,fy=2,interpolation=cv2.INTER_CUBIC))]
-                    result['wallet']=min((v for v in balances if v is not None),default=None)
-                    result['spent']=after_coin(self.reader,im,929,148,1130,178,retry=True)
-                    return result
+                    return self.read_final_bid(im,result)
                 result['wallet']=number(self.reader,im[64:90,1040:1136])
                 result['spent']=after_coin(self.reader,im,929,148,1130,178)
                 result['final'],faces=self.evidence.final(im,read_names=self.manual_roles is None)
@@ -542,7 +556,7 @@ class Vision:
         if not fast:self.read_cards(im,stage,result,on_clue)
         return result
 
-    def read_records(self,im,result):
+    def read_records(self,im,result,*,read_tiles=True):
         # The active yellow tab registers the drawer even when the board is covered.
         b,g,r=cv2.split(im[48:120,640:1030])
         tabs=cv2.connectedComponentsWithStats(np.uint8((r>95)&(g>145)&(b<75)))[2][1:]
@@ -636,7 +650,7 @@ class Vision:
             if not prefix and roles[0]:fact['actor']=roles[0]
             result['stats'].append(fact)
             result.setdefault('verified_stats',[]).append(fact)
-        if self.own_only:
+        if self.own_only and read_tiles:
             rows=grid_rows(im)
             if rows:
                 # The drawer covers the last columns. Only read individual

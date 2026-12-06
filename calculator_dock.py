@@ -6,6 +6,7 @@ import tkinter as tk
 
 from calculator_backdrop import user32, gdi32
 import hud_theme as hud
+from live_tables import RedCaseTable
 
 
 class MonitorInfo(ct.Structure):
@@ -47,13 +48,19 @@ class EdgeDock:
         wrap=min(width-24,round(root.winfo_fpixels('2.65i')))
         self.lines=[tk.Label(self.strip,bg=hud.PANEL,font=(hud.UI,9),anchor='w',
                              justify='left',wraplength=wrap,bd=0) for _ in range(3)]
+        self.case_table=RedCaseTable(self.strip)
+        self.risk=tk.Label(self.strip,bg=hud.PANEL,fg=hud.RARITY['S'],font=(hud.UI,9),
+                           anchor='w',justify='left',wraplength=wrap,bd=0)
 
     def show(self,view,show_clues,settlement_mean):
         amount='—'
         caption='期望总值'
-        if view.caption in ('预计藏品总值 · 期望','藏品总值'):
+        if view.caption=='已读线索冲突':caption=view.caption
+        elif view.caption in ('预计藏品总值 · 期望','盘面分组期望','藏品总值'):
             amount=view.amount
-        elif view.caption=='本盘快速估值':
+        elif view.caption in ('参考区间中点','格均候选均值'):
+            caption=view.caption;amount=view.amount
+        elif view.caption in ('本盘快速估值','盘面期望粗估'):
             caption='盘面暂估';amount=view.amount
         elif view.caption.startswith('全箱格均价') or view.reliability_source in ('本盘组合计算中','本盘组合已结算','本盘推演中断'):
             caption='格均候选' if view.caption.startswith('全箱格均价') else '已算总值' if view.accepted_trials else '参考范围'
@@ -68,11 +75,29 @@ class EdgeDock:
             if view.caption=='结算藏品总值':amount=view.amount
             elif settlement_mean is not None:
                 amount=f'拍前 {settlement_mean:,}'
+        if view.stage=='盘面暂不可读 · 上次估值':caption='上次盘面估值'
+        elif view.stage.endswith('沿用已读盘面'):caption='沿用已读盘面'
+        if view.bands:
+            label,probability=view.bands[0]
+            caption+=f'\n{label}　{probability}'
+        if view.hit_window and view.reliability_pct is not None:
+            timing='拍前' if view.stage=='结算' else '当前'
+            caption+=f'\n{timing}命中概率 {view.reliability_pct:.1f}%（±{view.reliability_tolerance_pct}%）'
+        if view.stage=='结算' and view.price_delta:
+            accuracy=f'{view.accuracy_pct:.1f}%' if view.accuracy_pct is not None else '无法计算'
+            caption+='\n结算准确度 '+accuracy
         rows=tuple((name,rank) for name,_,rank in view.cards if hud.clue_priority(rank)) if show_clues else ()
-        if self.content==(caption,amount,rows):return
-        self.content=caption,amount,rows
+        detail='\n'.join(filter(None,(view.red_info,view.risk_notice)))
+        content=caption,amount,rows,detail,view.red_cases,view.stage=='结算'
+        if self.content==content:return
+        self.content=content
+        self.case_table.show(view.red_cases,view.stage=='结算')
         self.caption.configure(text=caption)
         self.value.configure(text=amount)
+        if detail:
+            self.risk.configure(text=detail)
+            self.risk.pack(fill='x',after=self.caption.master)
+        else:self.risk.pack_forget()
         for index,line in enumerate(self.lines):
             if index>=len(rows):
                 line.pack_forget()

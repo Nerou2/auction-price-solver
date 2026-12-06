@@ -7,8 +7,9 @@ from random import Random
 import numpy as np
 from math import comb,gcd
 
-from calculator_space import DEFAULT_EMPTY_CELLS,ITEMS
+from calculator_space import DEFAULT_EMPTY_CELLS,ITEMS,bottom_empty_weight,row_mask
 from clue_rules import CATEGORIES, GRADES
+from calculator_rooms import red_count_weight
 
 
 PRICE=np.array([i['price'] for i in ITEMS])
@@ -97,14 +98,22 @@ def rectangle(x,y,w,h):
     return sum(((1<<w)-1)<<(12*j+x) for j in range(y,y+h))
 
 
-def counted_layouts(anchors,pools,hidden_pool,facts,rows,missing,area_limits,control=None):
+def outside_cells(widths):
+    """Physical cells outside the current candidate area, in the same 12-column grid."""
+    return sum((4095^((1<<int(w))-1))<<(12*y) for y,w in enumerate(() if widths is None else widths))
+
+
+def counted_layouts(anchors,pools,hidden_pool,facts,rows,missing,area_limits,control=None,domain=None,history=()):
     """Enumerate completions of a nearly located lot, including unmarked pieces."""
+    floors,widths=domain or ((),())
+    required=sum(((1<<w)-1)<<(12*y) for y,w in enumerate(floors))
+    blocked=outside_cells(widths)
     fixed=0
     for x,y,w,h in anchors:
         w,h=w or 1,h or 1
         if x<1 or y<1 or x+w>13 or y+h>rows+1:return {}
         rect=rectangle(x-1,y-1,w,h)
-        if fixed&rect:return {}
+        if (fixed|blocked)&rect:return {}
         fixed|=rect
     shape_pools=[dict(shape_groups(p)) for p in pools]
     hidden_shapes=dict(shape_groups(hidden_pool))
@@ -118,10 +127,10 @@ def counted_layouts(anchors,pools,hidden_pool,facts,rows,missing,area_limits,con
             for col in range(max(0,x-w),min(x,13-w)):
                 for row in range(max(0,y-h),min(y,rows+1-h)):
                     extra=rectangle(col,row,w,h)^bit
-                    if not fixed&extra:options.append((i,(w,h),extra))
+                    if not (fixed|blocked)&extra:options.append((i,(w,h),extra))
         free_options[i]=options
     hidden=[(-1,(w,h),r) for w,h in hidden_shapes for x in range(13-w) for y in range(rows+1-h)
-            if not (r:=rectangle(x,y,w,h))&fixed] if missing else []
+            if not (r:=rectangle(x,y,w,h))&(fixed|blocked)] if missing else []
     # A rounded average for (say) two-cell items admits only specific
     # integer denominators on the catalog price grid.
     size_limits=[]
@@ -148,10 +157,10 @@ def counted_layouts(anchors,pools,hidden_pool,facts,rows,missing,area_limits,con
         if control and not visits%128:control.check()
         if visits>150000:raise OverflowError
     def save(mask,extras):
-        if not area_limits[0]<=mask.bit_count()<=area_limits[1]:return
+        if required & ~mask or not area_limits[0]<=mask.bit_count()<=area_limits[1]:return
         shapes=(*selected,*sorted(extras))
         if any(sum(w*h==area for w,h in shapes) not in sizes for area,sizes in size_limits):return
-        layouts[shapes]=layouts.get(shapes,0)+1
+        layouts[shapes]=layouts.get(shapes,0)+bottom_empty_weight(mask,history)
     def place(mask,remaining,extras):
         budget()
         if mask.bit_count()>area_limits[1]:return
@@ -488,21 +497,25 @@ class SubtotalSampler:
         return mass
 
 
-def board_profiles(edges,area_limits,count,rng):
+def board_profiles(edges,area_limits,count,rng,widths=None):
     """Draw fresh left-packed row ends starting at this board's rightmost sightings."""
     edges=np.asarray(edges,dtype=int)
-    capacity=12*len(edges)
+    caps=np.full_like(edges,12) if widths is None else np.asarray(widths,dtype=int)
+    if caps.shape!=edges.shape or np.any(edges>caps):return np.empty((0,len(edges)),int)
+    capacity=int(caps.sum())
     lower=max(sum(edges),int(np.ceil(area_limits[0])))
     upper=min(capacity,int(np.floor(area_limits[1])))
     if lower>upper:return np.empty((0,len(edges)),int)
-    areas=np.arange(1,capacity+1)
+    areas=np.arange(max(1,lower),upper+1)
+    if not len(areas):return np.empty((0,len(edges)),int)
     # Keep sparser feasible boards in the prior, including those forced by clues.
     excess=np.maximum(0,capacity-areas-DEFAULT_EMPTY_CELLS)/12
     prior=1/(1+excess**2)
-    targets=np.clip(rng.choice(areas,count,p=prior/prior.sum()),lower,upper)
+    targets=rng.choice(areas,count,p=prior/prior.sum())
     # A row can grow only at its right edge. Vary the order of row extensions
     # around the game's upper-left packing tendency, without copying another lot.
-    y,x=np.nonzero(np.arange(12)>=edges[:,None])
+    columns=np.arange(12)
+    y,x=np.nonzero((columns>=edges[:,None]) & (columns<caps[:,None]))
     profiles=np.tile(edges,(count,1))
     if len(y):
         row_priority=rng.uniform(0,3,(count,len(edges)))+np.arange(len(edges))
@@ -513,9 +526,9 @@ def board_profiles(edges,area_limits,count,rng):
     return profiles
 
 
-def counted_price_trials(anchors,pools,hidden,facts,rows,missing,area_limits,weights,room_counts,*,control=None,progress=None):
+def counted_price_trials(anchors,pools,hidden,facts,rows,missing,area_limits,weights,room_counts,*,domain=None,history=(),control=None,progress=None):
     """Integrate over complete placements, then draw identities conditional on disclosed prices."""
-    layouts=counted_layouts(anchors,pools,hidden,facts,rows,missing,area_limits,control)
+    layouts=counted_layouts(anchors,pools,hidden,facts,rows,missing,area_limits,control,domain,history)
     if not layouts:return None
     shapes=[dict(shape_groups(pool)) for pool in pools]+[dict(shape_groups(hidden))]*missing
     partial=[not a[2] for a in anchors]+[False]*missing
@@ -560,7 +573,7 @@ def counted_price_trials(anchors,pools,hidden,facts,rows,missing,area_limits,wei
     return np.asarray(v),np.asarray(m)
 
 
-def partial_trials(anchors,pools,hidden_pool,facts,profiles,item_weights,room_counts,*,conditional=False,seed=43081,board_only=False,subtotals=False,control=None,on_first=None):
+def partial_trials(anchors,pools,hidden_pool,facts,profiles,item_weights,room_counts,*,conditional=False,seed=43081,board_only=False,subtotals=False,control=None,on_first=None,adjust_red=False,domain=None,history=()):
     """Propose occupied row ends, complete the board and sample items within each footprint."""
     rng=np.random.default_rng(seed)
     geometry=Random(seed)
@@ -591,7 +604,7 @@ def partial_trials(anchors,pools,hidden_pool,facts,profiles,item_weights,room_co
     ranges={k:(lo,hi) for k,lo,hi in facts}
     area_min,area_max=ranges.get('全部/占格',(0,12*rows))
     n_min,n_max=ranges.get('全部/件数',(1,12*rows))
-    totals=[];batches=[];masses=[];draw_cache={}
+    totals=[];batches=[];masses=[];red_counts=[];draw_cache={}
     clues=[(*key.split('/'),lo) for key,lo,hi in facts if lo==hi and
            key.split('/')[1] in ('总价','单件均价','每格均价')]
     options={}
@@ -672,19 +685,23 @@ def partial_trials(anchors,pools,hidden_pool,facts,profiles,item_weights,room_co
             draw_cache[group]=np.cumsum(weight/weight.sum())
             draw_cache[group][-1]=1
         return np.asarray(group)[np.searchsorted(draw_cache[group],rng.random(per_layout))]
+    floors,caps=domain or (edges,(12,)*rows)
+    minimum=np.maximum(floors,edges)
+    if np.any(minimum>caps):return None
     for batch,profile in enumerate(profiles):
         if control:control.check()
         layout_mass=1.
-        widths=np.maximum(profile,edges).astype(int).tolist()
+        widths=np.clip(profile,minimum,caps).astype(int).tolist()
         target=int(np.clip(sum(widths),area_min,area_max))
         # Exact area clues condition the proposed profile without disturbing any sighting.
         while sum(widths)!=target:
             grow=sum(widths)<target
-            choices=[i for i,w in enumerate(widths) if (w<12 if grow else w>edges[i])]
+            choices=[i for i,w in enumerate(widths) if (w<caps[i] if grow else w>minimum[i])]
             if not choices:break
             widths[geometry.choice(choices)]+=1 if grow else -1
         if sum(widths)!=target:continue
-        board=sum(((1<<w)-1)<<(12*j) for j,w in enumerate(widths))
+        board=row_mask(widths)
+        layout_mass*=bottom_empty_weight(board,history)
         free=board^fixed
         slots=list(pools)
         for i in unknown:
@@ -724,7 +741,7 @@ def partial_trials(anchors,pools,hidden_pool,facts,profiles,item_weights,room_co
             guide=conditional and bool(free) and (batch_hi==batch_lo or board_only and (batch_hi<len(slots)+free.bit_count() or batch_lo>len(slots)+1))
             if guide:
                 try:
-                    layout_mass=completion_mass(free,max(0,int(batch_lo)-len(slots)),int(batch_hi)-len(slots))
+                    layout_mass*=completion_mass(free,max(0,int(batch_lo)-len(slots)),int(batch_hi)-len(slots))
                 except OverflowError:
                     # The unguided proposal still has the original catalog law.
                     guide=False
@@ -796,10 +813,16 @@ def partial_trials(anchors,pools,hidden_pool,facts,profiles,item_weights,room_co
                 n=(GRADE[picks]==g).sum(axis=0)
                 valid &= (n>=lo)&(n<=hi)
             if valid.any():
+                if adjust_red:
+                    reds=(GRADE[picks[:,valid]]==4).sum(axis=0)
+                    red_counts.extend(reds)
+                    mass[valid]*=red_count_weight(reds)
                 totals.extend(PRICE[picks[:,valid]].sum(axis=0))
                 batches.extend([batch]*int(valid.sum()))
                 masses.extend(mass[valid])
                 if on_first is not None:
                     on_first(np.asarray(totals),np.asarray(masses))
                     on_first=None
-    return (np.asarray(totals),np.asarray(batches),np.asarray(masses)) if totals else None
+    if not totals:return None
+    trials=np.asarray(totals),np.asarray(batches),np.asarray(masses)
+    return (*trials,np.asarray(red_counts)) if adjust_red else trials

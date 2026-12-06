@@ -15,22 +15,25 @@ import hud_theme as hud
 from calculator_model import (ROOT, ROLES, TEXT, GRADES, CATEGORIES, FORECAST_TOLERANCE_PCT, state_for, valuation,apply_position_facts,tail_distribution,bounds,with_outlines,with_peak_counts,resolve_outline_grade,category_inventory,
                               offers_for, usable_marks, space_estimate, covered_area, final_quote, forecast_center, bank, sample_key, situation, weighted_quantiles, PriceDistribution,price_distribution,price_samples,peak_evidence,room_red_counts,board_count_limits)
 from calculator_rooms import ROOMS
-from calculator_model import board_price_trials, grid_totals, quick_board_value, trial_hit_rate
-from calculator_live import LiveForecast
+from calculator_model import BoardHit, board_hit_estimate, grid_totals, grid_candidate_weights, packing_footprint, quick_board_value, current_distribution, red_count_bounds, with_red_count, occupied_cell_options, with_occupied_cells
+from calculator_live import LiveForecast, BoardSearch, SearchResult, SearchStopped, solve_board
+from calculator_groups import BoardInfeasible
+from calculator_model import comparable_price_samples, category_value_spans
 from clue_rules import rule,prefers_unmarked,names_red_grade
 from calculator_replay import Display, TABLE_TITLES, covered_space_text, load_replay, write_replay
 from calculator_backdrop import CalculatorBackdrop
 from calculator_dock import EdgeDock
 from category_evidence import CategoryReveals
 from peak_reveal import FULL_PEAK,PeakReveal,RepeatReveal
-from live_tables import LiveTables, amount, span as table_span
-from calculator_space import SHAPES, ITEMS, candidate_indices, partial_candidates, miyabi_gaps, miyabi_outlines
+from live_tables import LiveTables, RedCaseTable, amount, span as table_span
+from calculator_space import SHAPES, ITEMS, layout, candidate_indices, partial_candidates, miyabi_gaps, miyabi_outlines
 from grade_forecast import short_clue
 from match import Match
 from source import GameSource,find_game,u
 from vision import Vision,number,score,tile_quality,red_art_absent,X0,Y0,DX,DY
 
 TITLE='拍卖计算器'
+REVIEW_CLUES='打开游戏的「已有线索」，在「记录」页上下滚动。计算器会按读到的线索自动核对并重算。'
 PICKER='挽昼 蕾米埃尔 雅 薇薇安 卡芙卡 南宫羽 佩洛伊斯 艾莲 赛维里安 叶瞬光 菲欧妮 妮可'.split()
 ITEM_BY_ID={item['id']:item for item in ITEMS}
 RED_CLUES={cid for cid,text in TEXT.items() if names_red_grade(text)}
@@ -76,8 +79,13 @@ class CalculatorVision(Vision):
                 cards.append((a['name'],a['q'],a['cat'],f"{a['w']}×{a['h']}",f'{price:,}'))
         return list(dict.fromkeys(cards))
 
-    def inspect(self,im,on_clue=None,*,game_window=False):
-        frame=super().inspect(im,on_clue)
+    def inspect(self,im,on_clue=None,*,game_window=False,saved_board=False,final_locked=False,review_records=False):
+        if final_locked and review_records:
+            record=dict(stage='线索记录',turn=0,stats=[],text=[],offers=[],marks=None,rows=None)
+            if self.read_records(im,record,read_tiles=False):return record
+        frame=super().inspect(im,on_clue,saved_board=saved_board,final_locked=final_locked)
+        if saved_board and frame and frame['stage'] in ('最终拍卖','结算'):return frame
+        if final_locked and not frame:return None
         cards=self.detail_candidates(im)
         if cards is not None:
             frame=dict(frame or dict(turn=0,text=[],reference=None),stage='藏品详情',detail_cards=cards,stats=[],offers=[],spent=None,wallet=None,final={})
@@ -122,6 +130,42 @@ class CalculatorVision(Vision):
         return [name,'','','']
 
 
+@lru_cache(maxsize=96)
+def initial_hit(state):
+    facts=with_outlines(state.facts,state.space)
+    if state.space.covered_count is not None:
+        n=state.space.covered_count
+        facts=(*facts,('全部/件数',n,n))
+    limits=bounds(state.tiles,facts,state.rows,state.space.free_caps)
+    if not limits:return None
+    if limits[0]==limits[1]:return board_hit_estimate(limits,None)
+    pairs=grid_totals(state)
+    if pairs is not None:
+        if not pairs:return None
+        if len(pairs)==1:return board_hit_estimate(limits,state.reference,pairs)
+        values,mass=grid_candidate_weights(state,pairs)
+        dist=current_distribution(values,mass,'盘面格均候选')
+        return BoardHit(dist.mean,(int(values[0]),int(values[-1])),dist.reliability_pct,dist.reliability_source)
+    point=quick_board_value(state)
+    if point is None:return None
+    return board_hit_estimate(limits,state.reference,mean=point)
+
+
+def value_warning(state,clued):
+    raise_estimate=[]
+    uncertain=[]
+    for category,width in category_value_spans(state):
+        if width<=0:continue
+        if category in ('音像文件','收藏纪念') and category not in clued:
+            raise_estimate.append(category)
+        else:uncertain.append(category)
+    lines=[]
+    if raise_estimate:
+        lines.append('、'.join(raise_estimate)+'信息不足，估值可能偏低，可适当上调。')
+    if uncertain:lines.append('、'.join(uncertain)+'信息不足，本场估值可能不准。')
+    return '\n'.join(lines)
+
+
 def ranked_bands(distribution):
     if distribution is None:return ()
     bins=sorted(distribution.bins,key=lambda b:(-b[2],b[0]))
@@ -163,8 +207,112 @@ def span(interval):
     return f'{lo:,}' if lo==hi else f'{lo:,} ～ {hi:,}'
 
 
+def fits_board(mark,rows):
+    x,y=mark['x'],mark['y']
+    return x>=1 and y>=1 and x+(mark.get('w') or 1)<=13 and y+(mark.get('h') or 1)<=rows+1
+
+
 def tile_cells(m):
     return {(m['x']+dx,m['y']+dy) for dx in range(m.get('w') or 1) for dy in range(m.get('h') or 1)}
+
+
+def visible_row_end(marks):
+    # A tall or wide item counts through its bottom-right cell.
+    return max(((m['y']+(m.get('h') or 1)-1,m['x']+(m.get('w') or 1)-1)
+                for m in marks or ()),default=(0,0))
+
+
+@dataclass(frozen=True)
+class BoardRead:
+    rows: int|None
+    marks: tuple
+    dark_tail: int
+    dark_cells: frozenset
+
+    def richness(self):
+        # Count independent observations, including the position of a partial
+        # tile. An identified catalog item supplies shape, grade and category.
+        fields=area=ids=0
+        for mark in self.marks:
+            identified=bool(mark.get('id'))
+            outline=bool(mark.get('w') and mark.get('h') and not mark.get('dashed'))
+            fields+=1+identified+(identified or outline)+bool(identified or mark.get('q'))+bool(identified or mark.get('cat'))
+            if outline:area+=mark['w']*mark['h']
+            ids+=identified
+        return fields,ids,area,self.dark_tail,len(self.dark_cells)
+
+
+def reconcile_records(receipts,all_facts,marks,rows,reference,entry,turn,evaluate):
+    """Keep verified receipts, then restore compatible board evidence in batches."""
+    facts=list(receipts)
+    tiles=[]
+    def check(fs,ms):
+        state=state_for(fs,ms,rows,reference,entry,turn=turn)
+        if ms and rows and not state.space:return None
+        result=evaluate(state)
+        return (state,result) if result[0]!='已读线索冲突' else None
+
+    # Try the complete geometry first. Most corrections only replace an old
+    # inferred count, so all independent tiles and clues can still contribute.
+    extra=[f for f in all_facts if f not in receipts]
+    for fs in (all_facts,facts):
+        valid=check(fs,marks)
+        if valid:
+            tiles=list(marks)
+            if fs is all_facts:return tiles,all_facts,*valid
+            break
+    else:
+        valid=check(facts,[])
+        if not valid:return None
+
+    end=time.monotonic()+1.5
+    def restore(batch,is_tile):
+        nonlocal valid
+        if not batch or time.monotonic()>=end:return
+        attempt=check(facts,tiles+batch) if is_tile else check(facts+batch,tiles)
+        if attempt:
+            (tiles if is_tile else facts).extend(batch)
+            valid=attempt
+        elif len(batch)>1:
+            half=len(batch)//2
+            restore(batch[:half],is_tile)
+            restore(batch[half:],is_tile)
+        elif is_tile:
+            m=batch[0]
+            if m.get('q') or m.get('cat') or m.get('id'):
+                outline={k:m[k] for k in ('x','y','w','h','dashed') if k in m}
+                outline.update(q='',cat='',id=0)
+                restore([outline],True)
+    if not tiles:
+        restore(sorted(marks,key=lambda m:(bool(m.get('id')),bool(m.get('w') and m.get('h'))),reverse=True),True)
+    restore(extra,False)
+    return tiles,facts,*valid
+
+
+class BottomDarkHistory:
+    def __init__(self):
+        self.rows=None
+        self.rounds={}
+
+    def observe(self,board,visible_dark,turn):
+        if self.rows!=board.rows:
+            self.rows=board.rows
+            self.rounds.clear()
+        if not self.rows:return ()
+        edges=[0]*self.rows
+        for m in board.marks:
+            for x,y in tile_cells(m):
+                if 1<=y<=self.rows:edges[y-1]=max(edges[y-1],x)
+        # Inside a left-packed row, darkness to the left of a sighting
+        # cannot mean empty. Only remember the uncertain lower-right suffix.
+        boundary=max(1,self.rows-board.dark_tail)
+        for x,y in tuple(self.rounds):
+            if y<boundary or x<=edges[y-1]:del self.rounds[x,y]
+        if turn:
+            for x,y in visible_dark:
+                if boundary<=y<=self.rows and edges[y-1]<x<=12:
+                    self.rounds.setdefault((x,y),set()).add(turn)
+        return tuple(sorted((12*(y-1)+x-1,len(turns)-1) for (x,y),turns in self.rounds.items() if len(turns)>1))
 
 
 class RevealCoverage:
@@ -227,8 +375,13 @@ class RevealCoverage:
         self.previous=(phase,[dict(m) for m in marks])
 
 
-def remember_tiles(previous,visible):
+def remember_tiles(previous,visible,partial=False):
     merged=[(m,tile_cells(m)) for m in visible]
+    if partial:
+        # A clipped fragment cannot split a previously confirmed rectangle.
+        known=[tile_cells(m) for m in previous if m.get('w') and m.get('h')]
+        merged=[(m,area) for m,area in merged if not any(
+            area & old and area!=old and (m.get('w') or not area<=old) for old in known)]
     for old in previous:
         area=tile_cells(old)
         matches=[i for i,(_,other) in enumerate(merged) if area & other]
@@ -410,8 +563,10 @@ class OperatorBid:
     step: int|None=None
     state: tuple|None=None
     distribution: PriceDistribution|None=None
+    board_hit: BoardHit|None=None
     live_samples: tuple|None=None
     grid_candidates: tuple=()
+    red_cases: tuple=()
     won: bool|None=None
     expense: int|None=None
 
@@ -439,7 +594,7 @@ class OperatorBid:
         expected_label=expected_amount=''
         if forecast and expense is not None:
             projected=forecast[1]-expense
-            metric='净收益期望' if self.state is not None or forecast[0][0]==forecast[0][1] else '净收益暂估'
+            metric='净收益期望' if self.distribution is not None or forecast[0][0]==forecast[0][1] else '净收益暂估'
             expected_label='获拍'+metric if self.won else '按本人出价若获拍 · '+metric
             expected_amount=f'{projected:+,}'
             if self.won is not True and total is not None:lines.append(f'按本人出价若获拍 · 按实价净盈亏 {total-expense:+,}')
@@ -451,10 +606,10 @@ class OperatorBid:
             elif share==0 and self.step and self.last_high<=total<self.last_high+self.step-4:
                 hammer=self.last_high
             if hammer and abs(max(hammer-total,0)/4-share)>1:hammer=None
-        if forecast and self.won is False and hammer and self.costs is not None and self.state is not None:
+        if forecast and self.won is False and hammer and self.costs is not None and (self.state is not None or self.live_samples is not None):
             samples=self.live_samples
-            if samples is None and forecast[0][0]!=forecast[0][1]:samples=price_samples(self.state)
-            if forecast and forecast[0][0]==forecast[0][1]:
+            if samples is None and self.state is not None and forecast[0][0]!=forecast[0][1]:samples=price_samples(self.state)
+            if samples is None and forecast[0][0]==forecast[0][1]:
                 projected=round(max(0,hammer-forecast[1])/4-self.costs)
             elif samples is not None:
                 values,weights,_=samples
@@ -487,10 +642,28 @@ class Calculator:
                 if self.last_final and old[-1].action.startswith('我的出价'):
                     self.last_final=(*self.last_final[:-1],replace(self.last_final[-1],action=old[-1].action))
         self.replay_error=''
+        self.settings_edit=Event()
         self.reset()
 
     def reset(self):
+        self.manual_red=None
+        self.manual_cells=None
+        self.settings_edit.clear()
         self.refresh=None
+        self.preview_key=self.preview=self.preview_hit=None
+        self.last_priced_view=None
+        self.best_board=None
+        self.final_board=None
+        self.final_view=None
+        self.final_settings=None
+        self.next_phase=None
+        self.checking_final_records=False
+        self.final_record_reveals=set()
+        self.failed_board_states=set()
+        self.retry_records=False
+        self.final_controls={}
+        self.final_quote_basis=(None,'仅按已证下限',None)
+        self.board_hidden=False
         if self.live:self.live.clear()
         self.session=Match()
         self.previous_stage=''
@@ -511,6 +684,8 @@ class Calculator:
         self.purchase_history={}
         self.shop_menus={}
         self.last_unmarked=set()
+        self.confirm_row_end=False
+        self.bottom_dark_history=BottomDarkHistory()
         self.dark_tail=0
         self.miyabi_dark=set()
         self.last_board_phase=None
@@ -627,22 +802,93 @@ class Calculator:
                 price_delta=f'{total-center:+,}'
                 comparison.append(f'拍前参考值 {center:,}')
         result,label,expected=self.operator.compare(self.forecast,total,self.receipt_net)
+        hit=self.operator.board_hit
+        if hit:
+            left,right=hit.window
+            verdict='命中' if left<=total<=right else '未命中'
+            basis='拍前期望' if self.forecast else '拍前参考区间中点'
+            comparison.insert(0,f'{basis} {hit.mean:,} · ±{FORECAST_TOLERANCE_PCT}% 区间 {span(hit.window)}'
+                                f' · {hit.source} {hit.pct:.1f}% · 实价{verdict}')
         if total is not None:
             if self.operator.grid_candidates:
                 actual=next((n for n,v in self.operator.grid_candidates if v==total),None)
                 comparison.insert(0,f'命中格均价候选 · 实际占 {actual} 格' if actual else '实价与拍前格均价候选不符')
-            else:comparison.insert(0,settled_band(self.operator.distribution,total))
+            if self.operator.distribution or not hit:comparison.insert(0,settled_band(self.operator.distribution,total))
         receipt=Display('结算',self.review_role,'结算藏品总值',
                        f'{total:,}' if total is not None else '—',
                        action='\n'.join(result+comparison),entry=self.review_entry,expectation_label=label,
-                       expectation_amount=expected,price_delta=price_delta,actual_net=self.receipt_net)
+                       expectation_amount=expected,price_delta=price_delta,actual_net=self.receipt_net,
+                       accuracy_pct=100*(1-abs(center-total)/total) if self.forecast and total>0 else None,
+                       reliability_pct=hit.pct if hit else None,reliability_source=hit.source if hit else '',
+                       reliability_tolerance_pct=FORECAST_TOLERANCE_PCT if hit else None,hit_window=hit.window if hit else None,
+                       red_cases=tuple((n,value,kind,total-value if value is not None else None)
+                                       for n,value,kind,_ in self.operator.red_cases))
         self.archive(receipt)
         return receipt
 
+    def initial_view(self,state,marks,stats,frame,entry,role,requested,manual_cells=None):
+        """Publish a read-only board projection before the optional full search and tables."""
+        if not (state.tiles or state.facts or marks):return None,None
+        rows=state.rows or frame.get('rows')
+        if rows:
+            heights=(rows,)
+        else:
+            # A covered bezel leaves several possible heights. Each must contain
+            # every observed outline. Never certify a guessed warehouse height.
+            bottom=max((m['y']+(m.get('h') or 1)-1 for m in marks),default=0)
+            heights=range(max(3,bottom),13)
+        estimates=[]
+        for height in heights:
+            candidate=state if state.rows==height and state.space else state_for(
+                stats,marks,height,state.reference or frame.get('reference'),entry,turn=state.turn)
+            if not candidate.space:continue
+            if manual_cells is not None:
+                candidate=with_occupied_cells(candidate,manual_cells)
+                if candidate is None:continue
+            if requested is not None:
+                branch=with_red_count(candidate,requested)
+                if branch is not None:candidate=branch
+            hit=initial_hit(candidate)
+            if hit is not None:estimates.append(hit)
+        if not estimates:return None,None
+        if len(estimates)==1:hit=estimates[0]
+        else:
+            limits=min(v.support[0] for v in estimates),max(v.support[1] for v in estimates)
+            hit=board_hit_estimate(limits,None,mean=round(np.mean([v.mean for v in estimates])))
+        stage=(f'第 {state.turn} 回合 · ' if state.turn and frame['stage']!='最终拍卖' else '')+frame['stage']
+        return Display(stage,role,'本盘快速估值',f'{hit.mean:,}',entry=entry,
+                       evidence=f'初估采用 {len(marks)} 件可读藏品及当前线索，完整摆放待核算',clue_notice=self.clue_notice,
+                       reliability_pct=hit.pct,reliability_source=hit.source,hit_window=hit.window,
+                       reliability_tolerance_pct=FORECAST_TOLERANCE_PCT),hit
+
+    def obscured_view(self):
+        self.board_hidden=True
+        if self.final_board and self.final_view:return replace(self.final_view,action='')
+        if self.last_priced_view is None:return Display('等待读取拍卖画面')
+        return replace(self.last_priced_view,stage='盘面暂不可读 · 上次估值',cards=(),action='',shop_until=None)
+
+    def show_final(self):
+        view=self.final_view
+        interval,caption,center=self.final_quote_basis
+        action=view.action if caption=='已读线索冲突' else final_quote(
+            interval,caption,view.entry,self.final_controls,self.session.final_expenses(),self.session.wallet,center).text
+        view=replace(view,stage='最终拍卖',action=action,shop_until=None,cards=())
+        bid=self.operator.submitted
+        if interval is None and not self.forecast and bid is None:return view
+        archived=replace(view,action=f'我的出价 {bid:,}\n'+action) if bid is not None else view
+        self.round_views[(self.session.turn,'最终拍卖')]=archived
+        if self.last_final!=(archived,) or self.replay_error:
+            self.last_final=(archived,)
+            self.save_pages(self.final_path,self.last_final)
+        return view
+
     def feed(self,r):
         started=r.get('_read_started',time.monotonic()) if r else time.monotonic()
-        self.refresh=None
-        if r is None:return self.settlement({}) if self.previous_stage=='结算' else Display('等待拍卖画面')
+        if r is None:
+            self.next_phase=None
+            if self.final_board and self.final_view:return replace(self.final_view,action='')
+            return self.settlement({}) if self.previous_stage=='结算' else self.obscured_view()
+        self.board_hidden=False
         stage=r['stage']
         if stage=='结算':return self.settlement(r)
         if self.previous_stage=='结算':
@@ -654,6 +900,31 @@ class Calculator:
             self.preview_role=r.get('selected','') if stage=='角色选择' else ''
             self.previous_stage=stage
             return Display(stage,self.preview_role)
+        checked_record=None
+        if self.final_board and self.final_view and stage=='线索记录':
+            if not (self.checking_final_records or REVIEW_CLUES in self.final_view.risk_notice):
+                return replace(self.final_view,action='')
+            self.checking_final_records=True
+            facts=[f for f in r.get('verified_stats',()) if f.get('owner') in ('1P','公共')]
+            revised=dict(self.session.stats)
+            for fact in facts:Match.store(revised,fact)
+            reveals=set(r.get('confirmed_reveals',()))
+            if (not self.retry_records and revised==self.session.stats and reveals<=self.final_record_reveals and
+                    not (r.get('red_clue_visible') and not self.red_clue_seen)):
+                return self.final_view
+            self.final_record_reveals.update(reveals)
+            checked_record=dict(stats=facts,verified_stats=facts,red_clue_visible=r.get('red_clue_visible',False),
+                                confirmed_reveals=tuple(sorted(reveals)),clue_sources=r.get('clue_sources',{}))
+            stage='最终拍卖'
+            r=dict(stage=stage,final=self.final_controls,_settings_only=True)
+        elif stage=='最终拍卖':
+            self.checking_final_records=False
+        if self.final_board:
+            phase=(stage,r.get('turn')) if stage in ('线索购买','公共线索','线索拍卖') and r.get('turn') else None
+            if phase and phase==self.next_phase:self.next_game()
+            else:
+                self.next_phase=phase
+                if stage!='最终拍卖' and self.final_view:return replace(self.final_view,action='')
         s=self.session
         fee=r.get('fee')
         if stage in ('线索购买','线索拍卖','公共线索') and not r.get('turn') and fee and fee==self.previous_fee:
@@ -676,6 +947,19 @@ class Calculator:
         if signal and self.room_candidate==signal:self.detected_entry=signal
         self.room_candidate=signal
         entry=self.room_choice or self.detected_entry
+        settings_only=r.get('_settings_only',False)
+        manual_cells=self.manual_cells
+        if stage=='最终拍卖':
+            self.final_controls=r.get('final',{})
+            if self.best_board:self.final_board=self.best_board
+            if self.final_board:
+                r=dict(stage=stage,turn=0,marks=None,rows=self.final_board.rows,reference=None,stats=[],text=[],
+                       offers=[],wallet=r.get('wallet'),spent=r.get('spent'),final=self.final_controls)
+                if checked_record:r.update(checked_record)
+                if not checked_record and not self.retry_records and self.final_view and self.final_settings==(entry,self.manual_red,manual_cells):
+                    s.observe_balances(r)
+                    self.operator.observe(self.final_controls,entry,s.final_expenses())
+                    return self.show_final()
         name=(r.get('roles') or [''])[0]
         if name and name==self.last_seen and name in ROLES:
             if self.own_role and self.own_role!=name:
@@ -689,19 +973,39 @@ class Calculator:
         self.previous_reference=reference
         raw_marks=r.get('marks')
         marks=usable_marks(raw_marks) if raw_marks is not None else None
+        height=r.get('rows')
+        visible_height=height or s.rows
+        if s.rows and height!=s.rows:
+            deeper=height and height>s.rows and any(not fits_board(m,s.rows) and fits_board(m,height)
+                                                   for m in marks or ())
+            if not (deeper and r.get('board_complete')):
+                height=visible_height=s.rows
+                r=dict(r,board_complete=False)
+            elif s.row_read!=height:
+                # Confirm a correction of the bezel before accepting deeper tiles.
+                visible_height=s.rows
+                r=dict(r,board_complete=False)
+        elif not s.rows and not marks and not r.get('board_complete'):
+            height=None
+        if marks and visible_height:marks=[m for m in marks if fits_board(m,visible_height)]
         rejected=len(raw_marks)-len(marks) if marks is not None else 0
+        r=dict(r,rows=height,marks=marks)
+        if rejected:r['board_complete']=False
         clean=dict(r,manual_roles=[self.own_role,'','',''],reference=stable_reference,early_role='',offers=[],
-                   marks=marks,
                    stats=[f for f in r.get('stats',[]) if f.get('owner','1P') in ('1P','公共')])
         previous=s.previous
         previous_notice=s.read_notice
         previous_stats=dict(s.stats)
         s.ingest(clean,restart=False)
+        if s.rows:self.board_memory=[m for m in self.board_memory if fits_board(m,s.rows)]
         fresh=s.marks if marks is not None and marks==previous else stable_tiles(previous,marks)
         phase=(stage,s.turn)
-        unmarked=set(map(tuple,r.get('unmarked_cells',())))
+        unmarked={(x,y) for x,y in r.get('unmarked_cells',()) if not s.rows or 1<=y<=s.rows}
         stable_dark=set()
         same_phase=phase==self.last_board_phase or self.last_board_phase==(stage,0)
+        live_grid=bool(marks and s.rows and height and 'unmarked_cells' in r and not rejected and not self.final_board)
+        row_end=visible_row_end(marks) if live_grid else (0,0)
+        self.confirm_row_end=live_grid and (not same_phase or row_end!=visible_row_end(previous))
         if not same_phase:self.dark_tail=0
         if s.rows and same_phase and 'unmarked_cells' in r:
             stable_dark=unmarked & self.last_unmarked
@@ -714,16 +1018,52 @@ class Calculator:
             if same_phase:
                 blank=(unmarked & self.last_unmarked)-occupied
                 if self.own_role=='雅' and (s.turn or 0)>=3:self.miyabi_dark.update(blank)
-                lost=[m for m in self.board_memory if m.get('q') in ('S','Z') and not m.get('id') and tile_cells(m)<=blank]
-                if lost:
-                    self.board_memory=[m for m in self.board_memory if m not in lost]
+                # Recheck the end of the current board independently of the richest
+                # historical frame. Only uncovered slot pixels can retract an old tile.
+                suffix=set()
+                if live_grid and not self.confirm_row_end:
+                    row,col=row_end
+                    suffix={(x,y) for y in range(row,s.rows+1)
+                            for x in range(col+1 if y==row else 1,13)}
+                    if not suffix<=blank:suffix.clear()
+                def outdated(m):
+                    cells=tile_cells(m)
+                    return bool(cells & suffix or
+                                (m.get('q') in ('S','Z') and not m.get('id') and cells<=blank))
+                if self.best_board:
+                    self.best_board=replace(self.best_board,marks=tuple(m for m in self.best_board.marks if not outdated(m)))
+                for m in self.board_memory:
+                    if outdated(m):s.confirmed_items.pop((m['x'],m['y']),None)
+                self.board_memory=[m for m in self.board_memory if not outdated(m)]
         self.last_unmarked=unmarked
         self.last_board_phase=phase
-        if fresh:self.board_memory=remember_tiles(self.board_memory,fresh)
-        record_marks=usable_marks(r.get('record_marks',[]))
+        if fresh:self.board_memory=remember_tiles(self.board_memory,fresh,partial=r.get('board_complete') is False)
+        record_marks=[m for m in usable_marks(r.get('record_marks',[])) if not s.rows or fits_board(m,s.rows)]
         confirmed_icons=stable_tiles(self.last_record_marks,record_marks)
         self.last_record_marks=record_marks
         if confirmed_icons:self.board_memory=remember_tiles(self.board_memory,confirmed_icons)
+        observed_board=BoardRead(s.rows,tuple(self.board_memory),self.dark_tail,frozenset(stable_dark))
+        if self.best_board and self.best_board.rows!=s.rows:self.best_board=None
+        chosen=observed_board
+        if self.final_board:chosen=self.final_board
+        elif self.best_board:
+            if not layout(chosen.marks,s.rows):
+                chosen=self.best_board
+            elif self.best_board.richness()>chosen.richness():
+                merged=remember_tiles(self.best_board.marks,observed_board.marks)
+                chosen=replace(self.best_board,marks=tuple(merged)) if layout(merged,s.rows) else self.best_board
+        if self.best_board and not self.final_board and s.rows:
+            # A clearer sighting in the upper rows and a confirmed dark bottom
+            # are independent. A real tile reaching the bottom supersedes it.
+            deepest,_=visible_row_end(chosen.marks)
+            tail=min(s.rows-deepest,max(self.best_board.dark_tail,observed_board.dark_tail))
+            bottom=frozenset((x,y) for y in range(s.rows-tail+1,s.rows+1) for x in range(1,13))
+            chosen=replace(chosen,dark_tail=tail,dark_cells=chosen.dark_cells|bottom)
+        self.board_memory=list(chosen.marks)
+        self.dark_tail,stable_dark=chosen.dark_tail,chosen.dark_cells
+        # Only confirmed pixels from this capture can accrue another round.
+        actual_dark=observed_board.dark_cells if not self.final_board else ()
+        bottom_history=self.bottom_dark_history.observe(chosen,actual_dark,s.turn)
         eligible_stage=stage in ('线索购买','线索拍卖')
         public=stage=='线索拍卖'
         market_key=(s.turn,stage)
@@ -778,6 +1118,7 @@ class Calculator:
         self.peak_reveal.observe(r,s.turn,marks,complete,TEXT,self.own_role)
         self.repeat_reveal.observe(r,s.turn,marks,complete,TEXT)
         direct_stats=list(s.stats.values())
+        clued_categories=set(tracker.promised)|tracker.clued_categories|{f['scope'] for f in direct_stats}
         if not self.red_clue_seen:
             self.red_clue_seen=bool(r.get('red_clue_visible') or
                 any(o.get('red_clue_visible') or o.get('id') in RED_CLUES for o in r.get('offers',())) or
@@ -827,8 +1168,36 @@ class Calculator:
         forecast_turn=s.turn or (2 if stage=='最终拍卖' else 0)
         def board_state(stats,marks):
             return state_for(stats,marks,s.rows,s.ref,entry,self.dark_tail,forecast_turn,self.own_role,stable_dark,
-                             sum(coverage.awards.values()),coverage.covered_count)
+                             sum(coverage.awards.values()),coverage.covered_count,bottom_history)
         state=board_state(inferred_stats,active_marks)
+        selected=self.manual_red
+        auto_zero=(not self.red_clue_seen and (stage=='最终拍卖' or state.turn>=4))
+        requested=selected if selected is not None else 0 if auto_zero else None
+        # First sightings are usable for a provisional number only. The normal
+        # two-frame check still owns board memory, exact counts and settlement.
+        preview_marks=active_marks or marks or []
+        preview_stats=inferred_stats
+        # A new, readable price receipt also constrains the first estimate.
+        # Its value enters permanent memory only on the usual confirmation.
+        scopes={(f['scope'],f['kind']) for f in inferred_stats}
+        new_stats=[f for f in clean['stats'] if (f['scope'],f['kind']) not in scopes]
+        if new_stats:preview_stats=[*inferred_stats,*new_stats]
+        preview_state=state
+        if new_stats or (not active_marks and marks):
+            preview_state=state_for(preview_stats,preview_marks,s.rows or r.get('rows'),
+                                    s.ref or reference,entry or signal or 0,turn=forecast_turn)
+        preview_key=(preview_state,requested,manual_cells,tuple((m['x'],m['y']) for m in preview_marks),
+                     r.get('rows') if not preview_state.rows else None,stage)
+        if preview_key!=self.preview_key:
+            self.preview_key=preview_key
+            self.preview,self.preview_hit=self.initial_view(preview_state,preview_marks,preview_stats,r,
+                                                           entry or signal or 0,self.own_role or name,requested,manual_cells)
+            if self.preview:
+                self.output=self.last_priced_view=self.preview
+        preview,preview_hit=self.preview,self.preview_hit
+        if not (preview or state.tiles or state.facts) and self.last_priced_view and not marks:
+            return self.obscured_view()
+        self.refresh=None
         if apply_position_facts(state,active_marks,category_rows,direct_stats):
             state=board_state(inferred_stats,active_marks)
         active_marks=[resolve_outline_grade(m) for m in active_marks]
@@ -842,23 +1211,34 @@ class Calculator:
                 high_area=area[0]-sum(low_areas.values())
                 inferred_stats=[*inferred_stats,dict(scope='金红',kind='占格',value=high_area)]
                 state=board_state(inferred_stats,active_marks)
-        def evaluate(st):return valuation(st,preview=self.live is not None)
+        self.retry_records=False
+        def evaluate(st):
+            if st in self.failed_board_states:return '已读线索冲突',None,None
+            return valuation(st,preview=True)
+        receipts=[fact for fact in direct_stats if fact.get('source') in ('线索记录','技能记录')]
+        reconciled=False
         caption,interval,limits=evaluate(state)
         if caption=='已读线索冲突' and (active_marks or inferred_stats):
             gap_notes=[]
             # An ambiguous tile assignment must not erase a separately
             # completed census. Prefer those counts with the direct board.
-            candidates=[self.board_memory]
-            if r.get('board_complete') and marks and marks==previous and not rejected and fresh!=self.board_memory:
-                candidates.append(fresh)
+            candidates=[chosen]
+            if not self.final_board:
+                if observed_board!=chosen:candidates.append(observed_board)
+                if self.best_board and self.best_board not in candidates:candidates.append(self.best_board)
+                if r.get('board_complete') and marks and marks==previous and not rejected and fresh!=self.board_memory:
+                    candidates.append(replace(observed_board,marks=tuple(fresh)))
             census=[f for f in inferred_stats if f['kind']=='件数' and
                     tracker.counted.get(f['scope'])==float(f['value'])==float(f.get('upper',f['value']))]
             alternatives=[(stats,subset) for stats in ([direct_stats+census,direct_stats] if census else [direct_stats])
                           for subset in candidates]
-            for stats,subset in alternatives:
-                alternative=board_state(stats,subset)
+            for stats,board in alternatives:
+                subset=list(board.marks)
+                alternative=state_for(stats,subset,s.rows,s.ref,entry,board.dark_tail,forecast_turn,self.own_role,
+                                      board.dark_cells,sum(coverage.awards.values()),coverage.covered_count,bottom_history)
                 check=evaluate(alternative)
                 if check[0]!='已读线索冲突':
+                    self.dark_tail,stable_dark=board.dark_tail,board.dark_cells
                     self.board_memory=list(subset)
                     active_marks,state=subset,alternative
                     category_rows=[];positions=[]
@@ -868,14 +1248,72 @@ class Calculator:
                 active_marks=self.board_memory
                 state=state_for(direct_stats,active_marks,s.rows,s.ref,entry,turn=forecast_turn)
                 category_rows=[];positions=[]
+                if receipts:
+                    corrected=reconcile_records(receipts,direct_stats,active_marks,s.rows,s.ref,entry,forecast_turn,evaluate)
+                    if corrected:
+                        active_marks,inferred_stats,state,(caption,interval,limits)=corrected
+                        reconciled=True
+        if state.space and not (state.tiles or state.facts) and limits is None:
+            limits=bounds((),(),state.rows,state.space.free_caps)
+            if not interval:interval=limits
+        if not self.final_board and state.space and state.tiles and limits and caption!='已读线索冲突':
+            self.best_board=BoardRead(s.rows,tuple(dict(m) for m in self.board_memory),
+                                      self.dark_tail,frozenset(stable_dark))
+            if stage=='最终拍卖':self.final_board=self.best_board
+        cell_counts=occupied_cell_options(state) if caption!='已读线索冲突' else ()
+        suggested_cells=None
+        if cell_counts:
+            floor=sum(packing_footprint(state)[0])
+            suggested_cells=next((n for n in cell_counts if n>=floor),cell_counts[-1])
+        cells_applied=False
+        if manual_cells is not None and manual_cells in cell_counts:
+            locked=with_occupied_cells(state,manual_cells)
+            checked=evaluate(locked)
+            if checked[0]!='已读线索冲突':
+                state=locked
+                caption,interval,limits=checked
+                cells_applied=True
         pairs=grid_totals(state) if interval else None
+        hit_limits=limits
+        if limits and not pairs and state.space and state.space.covered_count is not None:
+            n=state.space.covered_count
+            facts=(*with_outlines(state.facts,state.space),('全部/件数',n,n))
+            hit_limits=bounds(state.tiles,facts,state.rows,state.space.free_caps) or limits
+        red_limits=red_count_bounds(state) if caption!='已读线索冲突' else None
+        known_red=red_limits[0] if red_limits and red_limits[0]==red_limits[1] else None
+        forecast_state=state
+        rejected_choice=False
+        if requested is not None and red_limits:
+            conditioned=with_red_count(state,requested)
+            if conditioned is not None and (not pairs or grid_totals(conditioned)):
+                forecast_state=conditioned
+            else:rejected_choice=True
+        conditional=forecast_state is not state
+        default_zero=conditional and selected is None
+        observed=state if conditional else None
+        cases=()
+        case_points={}
+        if (selected is None or rejected_choice) and known_red is None and red_limits:
+            for n in (0,1,2):
+                candidate=with_red_count(state,n)
+                if candidate is None or pairs and not grid_totals(candidate):
+                    case_points[n]=(None,'线索排除')
+                    continue
+                cases+=((n,candidate),)
+                quick_case=quick_board_value(candidate)
+                case_points[n]=(quick_case,'粗估' if quick_case is not None else '待核算')
         prior=None
         job=None
-        if self.live:
-            search=state.space and limits and caption not in ('线索已确定','全箱格均速算','已读线索冲突')
-            if search and state.turn<2:
-                prior=price_distribution(state,prior_only=True)
-            job=self.live.request(state if search else None,limits,started)
+        search=state.space and limits and caption not in ('线索已确定','已读线索冲突')
+        if search and state.turn<2 and not cells_applied and not pairs and selected is None and not cases:prior=price_distribution(state,prior_only=True)
+        if self.live:job=self.live.request(forecast_state if search and not prior else None,limits,started,observed,cases)
+        immediate=None
+        if search and not prior and not self.live:
+            offline=BoardSearch(limits,started+14.,observed,cases)
+            try:solve_board(forecast_state,offline)
+            except SearchStopped:pass
+            except BoardInfeasible:offline.result=SearchResult(infeasible=True)
+            immediate=replace(offline.result,finished=True)
         ranking_state=state if caption!='已读线索冲突' else state_for([],active_marks,s.rows,s.ref,entry,turn=forecast_turn)
         quotes=offers_for(dict(r,public_used=s.turn in self.public_wins,category_coverage=tracker.promised,
                                purchase_history=tuple(self.purchase_history.values())),
@@ -886,44 +1324,73 @@ class Calculator:
         cards=tuple((f"{q['slot']} 号　{q['name']}",'免费' if q['cost']==0 else amount(q['cost']),q['rank'])
                     for q in ranked)
         evidence=f'已见 {len(active_marks)} 件　·　数值线索 {len(s.stats)} 条'
+        if receipts:evidence+=f'　·　已按 {len(receipts)} 条线索记录核对估值'
+        if reconciled:evidence+='（已排除不相容的旧识别）'
+        if stage=='最终拍卖' and self.final_board:evidence+='　·　终拍沿用本局最完整盘面'
         if limits:evidence+='\n盘面与线索可证下限 '+f'{limits[0]:,}'
+        reference_conflict=bool(s.ref and limits and limits[1] is not None and limits[1]<s.ref[0])
         if s.ref:
             evidence+='\n游戏参考 '+span(s.ref)
-            if limits and limits[1] is not None and limits[1]<s.ref[0]:evidence+=' · 与已知价值冲突，采用线索'
+            if reference_conflict:evidence+=' · 与已知价值冲突，采用线索'
         if s.read_notice:evidence+='\n'+s.read_notice.split('　',1)[-1]
-        quick=quick_board_value(state) if job and not prior else None
-        if stage=='最终拍卖':self.operator.observe(r.get('final',{}),entry,s.final_expenses())
-        def render(result,caption=caption,interval=interval,evidence=evidence):
-            if result and not prior and not result.band and interval and state.reference:
+        quick_estimate=quick_board_value(forecast_state) if search and not prior and not pairs and not (immediate and (immediate.distribution or immediate.infeasible)) else None
+        if stage=='最终拍卖' and not settings_only:self.operator.observe(r.get('final',{}),entry,s.final_expenses())
+        def render(result,caption=caption,interval=interval,evidence=evidence,pairs=pairs):
+            applied=conditional and not (result and result.default_overruled)
+            packing_state=forecast_state if applied else state
+            floors,widths=packing_footprint(packing_state)
+            if applied and pairs:pairs=grid_totals(forecast_state)
+            quick=quick_estimate if applied or not conditional else None
+            if selected is not None and (rejected_choice or result and result.default_overruled):
+                red_info=f'手选 {selected} 红与已知线索冲突，采用盘面结果'
+            elif known_red is not None:red_info=f'盘面已确定 {known_red} 红'
+            elif selected is not None:red_info=f'按手选 {selected} 红预测'
+            elif default_zero and applied:red_info='末轮未见 Z 线索，主预测暂按 0 红'
+            else:red_info=''
+            case_values=case_points.copy()
+            if result:
+                for n,value in result.red_means:
+                    if n in case_values:case_values[n]=(value,'推演' if value is not None else '线索排除')
+            red_cases=tuple((n,value,kind,None) for n,(value,kind) in case_values.items())
+            sampled=result.distribution if result else None
+            if result and result.infeasible:
+                if receipts and not reconciled and state not in self.failed_board_states:
+                    self.failed_board_states.add(state)
+                    self.retry_records=True
+                caption,interval='已读线索冲突',None
+            if result and interval and state.reference:
                 low=max(interval[0],state.reference[0])
                 high=min(interval[1],state.reference[1]) if interval[1] is not None else state.reference[1]
                 if low<=high:
                     interval=(low,high)
                     caption='按游戏参考暂估'
-            if result and result.band and not prior:
-                interval=result.band
-                caption='本盘模拟' if result.distribution else '已算组合范围'
             display_caption='藏品总值' if caption=='线索已确定' else '预计藏品总值'
             if caption=='已算组合范围':
                 display_caption='本盘可行组合示例' if interval[0]==interval[1] else '本盘已算组合的总值范围'
             if caption=='线索可行范围':display_caption='藏品总值可行边界 · 样本不足'
             if caption=='盘面与线索边界':display_caption='盘面与线索可证范围'
             if caption.startswith('已读格均价'):display_caption=caption
-            distribution=prior
-            if result and prior and result.distribution:
-                pct=trial_hit_rate(result.samples,prior.mean)
-                if pct is not None:distribution=replace(prior,reliability_pct=pct,reliability_source='本盘模拟')
-            elif result and not prior:distribution=result.distribution
-            elif not result and interval and caption not in ('盘面与线索边界','全箱格均速算'):
-                distribution=price_distribution(state,prior_only=self.live is not None and state.turn<2)
+            distribution=sampled or prior
+            grid_values=None
+            if pairs and len(pairs)>1 and not sampled and caption!='已读线索冲突':
+                grid_values,grid_mass=grid_candidate_weights(packing_state,pairs)
+                distribution=current_distribution(grid_values,grid_mass,'盘面格均候选')
+            if sampled:interval=result.band
+            if not distribution and not search and interval and (state.turn<2 and not cells_applied or caption=='线索已确定'):
+                distribution=price_distribution(state,prior_only=True)
             if not distribution and caption in ('按游戏参考暂估','游戏参考区间'):
                 display_caption='游戏参考范围' if interval==tuple(s.ref or ()) else '盘面与游戏参考范围'
             main_amount=span(interval)
-            if result and not result.band and quick is not None:
+            if sampled:
+                if sampled.reliability_source=='可行摆放粗估':
+                    evidence+=f'\n{result.layouts} 种可行分组等权粗估，组内按候选价值抽样'
+                else:
+                    evidence+=f'\n{result.layouts} 次摆放产生 {result.draws:,} 个符合本盘线索的总价结果'
+            elif quick is not None and caption!='已读线索冲突':
                 display_caption='本盘快速估值'
                 main_amount=f'{quick:,}'
-                evidence+='\n按当前轮廓、数值线索与图鉴权重暂估'
-            if pairs:
+                evidence+='\n按汇总线索暂估，尚未验证完整摆放'
+            if pairs and caption!='已读线索冲突':
                 display_caption='全箱格均价 · 候选总价' if len(pairs)>1 else '全箱格均价 · 总价已确定'
                 if len(pairs)<=3:main_amount=' / '.join(f'{v:,}' for _,v in pairs)
                 if len(pairs)<=8:
@@ -935,10 +1402,27 @@ class Calculator:
                 display_caption='预计藏品总值 · 期望'
                 main_amount=f'{distribution.mean:,}'
                 evidence+='\n拍前估值区间 '+span(interval)
+            shown_mean = distribution.mean if distribution else quick
+            hit = board_hit_estimate(hit_limits, state.reference, pairs, shown_mean) if caption!='已读线索冲突' else None
+            if distribution and distribution.reliability_pct is not None and interval:
+                support=((int(result.samples[0].min()),int(result.samples[0].max())) if sampled else (int(grid_values[0]),int(grid_values[-1])) if grid_values is not None
+                         else hit.support if hit else interval)
+                hit=BoardHit(distribution.mean,support,distribution.reliability_pct,distribution.reliability_source)
+            self.operator.board_hit = hit
+            midpoint_only=bool(hit and shown_mean is None and not pairs and hit.support[0]!=hit.support[1])
+            if midpoint_only:
+                evidence+=f'\n参考区间中点 {hit.mean:,}'
+                display_caption='预测期望'
+                main_amount='推演中' if result and not result.finished else '等待盘面组合'
+                self.operator.board_hit=hit=None
+            if not (distribution or pairs or midpoint_only) and quick is None and caption not in ('已读线索冲突','线索已确定'):
+                display_caption='预测期望'
+                main_amount='推演中' if result and not result.finished else '等待盘面组合'
+            if hit and hit.source!='线索已确定':
+                evidence+='\n命中率估算依据　'+hit.source+'　'+span(hit.support)
             status=(f'第 {s.turn} 回合 · ' if s.turn and stage!='最终拍卖' else '')+stage
             role=self.own_role or self.preview_role
             action=''
-            if caption=='已读线索冲突':action='线索冲突，请核对'
             if stage=='线索购买':
                 if self.personal_limit is not None:
                     status+=f'　{self.personal_used}/{self.personal_limit}'
@@ -947,13 +1431,14 @@ class Calculator:
             center=None
             self.operator.grid_candidates=pairs or ()
             forecast_available=interval and (distribution is not None or state.turn<2 and not pairs)
-            self.operator.live_samples=result.samples if result and distribution and not prior else None
+            self.operator.live_samples=result.samples if sampled else None
+            if grid_values is not None:self.operator.live_samples=(grid_values,grid_mass,None)
             if forecast_available:
-                center=distribution.mean if distribution else forecast_center(interval,caption)
+                center=shown_mean if shown_mean is not None else forecast_center(interval,caption)
                 self.forecast=(interval,center)
-                self.operator.state=state if distribution else None
+                self.operator.state=state if distribution and self.operator.live_samples is None else None
                 self.operator.distribution=distribution
-            elif quick is not None:
+            elif quick is not None and caption!='已读线索冲突':
                 self.forecast=(limits,quick)
                 self.operator.state=None
                 self.operator.distribution=None
@@ -961,11 +1446,17 @@ class Calculator:
                 self.forecast=None
                 self.operator.state=None if self.live or caption=='已读线索冲突' else state
                 self.operator.distribution=None
+            if midpoint_only:
+                self.forecast=None
+                forecast_available=False
+                center=None
+            elif hit and not distribution:
+                self.forecast=(hit.support,hit.mean)
+                if forecast_available:center=hit.mean
             if stage=='最终拍卖':
                 quote_interval,quote_caption=(interval,caption) if forecast_available else (limits,'仅按已证下限')
-                quote=final_quote(quote_interval,quote_caption,entry,r.get('final',{}),s.final_expenses(),s.wallet,center)
-                if caption!='已读线索冲突':action=quote.text
-            allow_located=not pairs and (not job or bool(result.distribution))
+                self.final_quote_basis=(quote_interval,caption if caption=='已读线索冲突' else quote_caption,center)
+            allow_located=not pairs and state.turn<2
             occupancy=space_estimate(state,allow_located) if caption!='已读线索冲突' else None
             space_text=''
             if occupancy:
@@ -978,11 +1469,27 @@ class Calculator:
                         space_text=covered_space_text(used,cap)
                     else:
                         space_text+=f'　·　预计另藏 0 件，未揭示占格 {table_span(max(0,cap-empty[1]-used),max(0,cap-empty[0]-used))} 格'
+                if cells_applied:
+                    space_text=f'已确认占 {manual_cells}/{cap} 格　·　空 {cap-manual_cells} 格'
                 if pairs:
                     likely=[(n,v) for n,v in pairs if cap-empty[1]<=n<=cap-empty[0]]
                     if 0<len(likely)<=6 and len(pairs)>1:
                         space_text+='\n预计占格内　'+'、'.join(f'{n} 格 {v:,}' for n,v in likely)
-                tail=tail_distribution(state,allow_located)
+                row,col=visible_row_end(chosen.marks)
+                if not cells_applied and row and col==floors[row-1] and all(n==12 for n in floors[:row-1]):
+                    space_text+=f'\n当前数到第 {row} 行第 {col} 列，按 {(row-1)*12+col} 格起算'
+                    if col<widths[row-1]:
+                        space_text+=f'，第 {table_span(col+1,widths[row-1])} 列可能留空'
+                empty_rows=widths.count(0)
+                if empty_rows:
+                    label='末行' if empty_rows==1 else f'末 {empty_rows} 行'
+                    space_text+=f'\n{label} {12*empty_rows} 格连续全暗，暂按空行估算'
+                elif state.space.dark_tail:
+                    space_text+='\n底行尚未见藏品，保留可能占格'
+                uncertain_dark=sum(floors[i//12]<=i%12<widths[i//12] for i,_ in state.space.bottom_history)
+                if uncertain_dark and not cells_applied:
+                    space_text+=f'\n底部 {uncertain_dark} 格跨回合仍全暗，估值更倾向留空'
+                tail=tail_distribution(state,allow_located) if state.turn<2 and not cells_applied else None
                 if tail is not None:
                     first=s.rows-state[5].dark_tail+1
                     label=f'第 {first}–{s.rows} 行' if first!=s.rows else f'第 {s.rows} 行'
@@ -990,6 +1497,9 @@ class Calculator:
                 evidence+=f'\n直接已见 {used}/{cap} 格　·　靠左堆叠至少 {packed}/{cap} 格　·　外轮廓约 {contour}/{cap} 格　·　预计还藏 {table_span(*hidden)} 件'
             elif state[5] is not None and state[3]:
                 space_text=f'已见占格 {state[5].used}/{12*state[3]}　·　盘面与线索待核对'
+            if manual_cells is not None and not cells_applied:
+                notice=f'手动确认的 {manual_cells} 格与当前盘面或线索不符'
+                space_text='\n'.join(filter(None,(notice+('，当前按自动估算' if cell_counts else ''),space_text)))
             tables=detail_tables(state,ranked,tuple(sorted(set(tracker.promised)|set(tracker.grade_fields))),tuple(sorted(tracker.read_counts.items())))
             if role=='雅' and caption!='已读线索冲突':
                 certified={k:int(a) for k,a,b in state[1] if a==b}
@@ -1000,8 +1510,8 @@ class Calculator:
                     lo,hi=high['件数']
                     split=[sum(m.get('q')==g for m in active_marks) for g in ('S','Z')]
                     space_text+=f'\n金红合计 {lo} 件' if lo==hi else f'\n金红合计 至少 {lo} 件'
-                    if lo!=hi and distribution:
-                        samples=(result.samples[0],result.samples[1],None) if result and result.samples is not None else price_samples(state)
+                    if lo!=hi and distribution and state.turn<2:
+                        samples=comparable_price_samples(state)
                         if samples is not None and samples[2] is not None:
                             counts=bank(sample_key(state))['金红/件数'][samples[2]]
                             typical=weighted_quantiles(counts,samples[1],[.1,.9])
@@ -1082,37 +1592,54 @@ class Calculator:
             other_counts=[labels[c] for c in labels if role!='南宫羽' or c not in ('珠宝饰品','收藏纪念')]
             if other_counts:space_text+='\n品类点数　'+'　'.join(other_counts)
             if details:notice+='\n'+'　'.join(details)
-            source=distribution.reliability_source if distribution else ''
-            accepted=None
-            if result and not distribution:
-                accepted=len(result.samples[0]) if result.samples is not None else 0
-                source=('本盘组合已结算' if result.finished else '本盘组合计算中')
-                if result.failed:source='本盘推演中断'
-            elif state.turn>=2 and not distribution and interval and not pairs and not self.live:
-                source='等待读取盘面' if not state.tiles else '本盘模拟'
-                trials=board_price_trials(state,True)
-                accepted=len(trials[0]) if trials is not None else 0
+            if caption=='已读线索冲突':
+                display_caption,main_amount='已读线索冲突','—'
+            source=hit.source if hit else '' if caption=='已读线索冲突' else '等待读取盘面'
+            risk=''
+            if hit and caption!='线索已确定':
+                risk=value_warning(state,clued_categories)
+            if caption=='已读线索冲突' or reference_conflict or '冲突' in red_info:
+                risk='\n'.join(filter(None,(REVIEW_CLUES,risk)))
             view=Display(status,role,display_caption,main_amount,evidence,cards,action=action,space=space_text,
+                         cell_counts=cell_counts,suggested_cells=suggested_cells,
                          tables=tables,entry=entry,shop_until=self.shop_until,valuables=valuables,clue_notice=notice,
-                         bands=ranked_bands(distribution),reliability_pct=distribution.reliability_pct if distribution else None,
-                         reliability_tolerance_pct=FORECAST_TOLERANCE_PCT if distribution else None,
-                         reliability_source=source,accepted_trials=accepted)
+                         bands=ranked_bands(distribution),reliability_pct=hit.pct if hit else None,
+                         accepted_trials=result.draws if sampled else None,
+                         reliability_tolerance_pct=FORECAST_TOLERANCE_PCT if hit else None,
+                         hit_window=hit.window if hit else None,
+                         reliability_source=source,risk_notice=risk,red_info=red_info,
+                         red_cases=red_cases if caption!='已读线索冲突' else ())
+            if preview and main_amount in ('推演中','等待盘面组合'):
+                self.forecast=(preview_hit.support,preview_hit.mean)
+                self.operator.board_hit=preview_hit
+                view=replace(view,caption=preview.caption,amount=preview.amount,
+                             evidence=view.evidence+'\n'+preview.evidence,
+                             risk_notice='\n'.join(filter(None,(
+                                 REVIEW_CLUES if REVIEW_CLUES in risk else '',
+                                 value_warning(preview_state,clued_categories|{f['scope'] for f in new_stats})
+                                 if preview_hit.support[0]!=preview_hit.support[1] else ''))),
+                             reliability_pct=preview.reliability_pct,reliability_source=preview.reliability_source,
+                             reliability_tolerance_pct=preview.reliability_tolerance_pct,hit_window=preview.hit_window)
+            if (not preview and main_amount in ('推演中','等待盘面组合') and self.last_priced_view
+                    and not r.get('board_complete')):
+                return self.obscured_view()
+            self.operator.red_cases=view.red_cases
+            if view.amount.replace(',','').isdigit():self.last_priced_view=view
+            elif caption=='已读线索冲突':self.last_priced_view=None
+            if raw_marks is not None and not marks and r.get('board_complete') is False and self.board_memory:
+                view=replace(view,stage=view.stage+' · 沿用已读盘面')
             if eligible_stage or stage in ('公共线索','最终拍卖'):
-                self.round_views[(s.turn,stage)]=replace(view,shop_until=None)
-            if stage=='最终拍卖' and (interval or self.operator.submitted is not None):
-                bid=self.operator.submitted
-                action='\n'.join(filter(None,(f'我的出价 {bid:,}' if bid is not None else '',view.action)))
-                final=replace(view,action=action,shop_until=None)
-                self.round_views[(s.turn,stage)]=final
-                if (final,)!=self.last_final or self.replay_error:
-                    self.last_final=(final,)
-                    self.save_pages(self.final_path,self.last_final)
+                self.round_views[(s.turn,stage)]=replace(view,stage=status,shop_until=None)
+            if stage=='最终拍卖':
+                self.final_settings=(entry,selected,manual_cells)
+                self.final_view=replace(view,stage=stage)
+                return self.show_final()
             return view
         if job:
             result=job.current()
             self.refresh=(job,result,render)
             return render(result)
-        return render(None)
+        return render(immediate)
 
     def refresh_forecast(self):
         if self.refresh:
@@ -1120,12 +1647,13 @@ class Calculator:
             result=job.current()
             if result is not previous:
                 self.refresh=(job,result,render)
-                self.output=render(result)
+                view=render(result)
+                self.output=self.obscured_view() if self.board_hidden else view
 
     def run(self):
         self.live=LiveForecast()
         source=GameSource(minimum_update_interval=75)
-        stamp_used=0;last_lookup=0;hwnd=None;attached=0;last_game_frame=0
+        stamp_used=0;last_lookup=0;hwnd=None;attached=0
         try:
             vision=CalculatorVision()
             while not self.stop.wait(.04):
@@ -1139,38 +1667,43 @@ class Calculator:
                 if not hwnd or u.IsIconic(hwnd):
                     if source.control:source.close()
                     self.output=Display('游戏已最小化' if hwnd else '等待游戏窗口');continue
+                source.set_sample_period(1.0 if self.previous_stage=='最终拍卖' else 0.)
                 if source.window!=hwnd:
                     try:source.attach(hwnd)
                     except (OSError,RuntimeError):
                         self.output=Display('正在连接游戏窗口');self.stop.wait(.6);continue
                     attached=now;stamp_used=0
+                if (self.final_board and self.final_view and
+                        self.final_settings!=(self.room_choice or self.detected_entry,self.manual_red,self.manual_cells)):
+                    self.settings_edit.clear()
+                    self.output=self.feed(dict(stage='最终拍卖',turn=0,final=self.final_controls,_settings_only=True))
                 self.refresh_forecast()
                 image,stamp=source.read()
-                if (stamp_used and stamp==stamp_used and self.previous_stage=='结算' and self.receipt_total is None
-                        and now-max(stamp,attached)>.55):
-                    # A static receipt may stop generating capture events.
-                    # Reopen capture for a fresh frame instead of confirming a cached image.
+                if self.settings_edit.is_set():
+                    self.settings_edit.clear()
+                    if stamp_used and stamp==stamp_used:
+                        source.close()
+                        continue
+                needs_confirmation=(self.previous_stage=='结算' and self.receipt_total is None or
+                                    (self.confirm_row_end or self.preview is not None and not self.board_memory) and not self.board_hidden)
+                confirm_delay=1.25 if self.previous_stage=='最终拍卖' else .55
+                if stamp_used and stamp==stamp_used and needs_confirmation and now-max(stamp,attached)>confirm_delay:
+                    # Confirm a changed bottom row even if the game stops presenting new frames.
                     source.close()
                     continue
                 if image is None or now-stamp>2:
                     if now-max(attached,stamp)>6:source.close()
                     if self.previous_stage=='结算' and self.output.stage=='结算':continue
-                    if image is not None and stamp==stamp_used and self.output.amount!='—':continue
-                    self.output=Display('等待读取画面');continue
+                    self.output=self.obscured_view();continue
                 if stamp!=stamp_used:
-                    frame=vision.inspect(image,game_window=True)
+                    frame=vision.inspect(image,game_window=True,saved_board=self.best_board is not None,
+                                         final_locked=self.final_board is not None,
+                                         review_records=bool(self.checking_final_records or self.final_view and
+                                                             REVIEW_CLUES in self.final_view.risk_notice))
                     if frame is not None:
                         frame['captured']=stamp
                         frame['_read_started']=now
-                        self.output=self.feed(frame);last_game_frame=now
-                    elif self.previous_stage=='结算':
-                        self.output=self.settlement({})
-                    elif now-last_game_frame<=2 and (self.output.cards or self.output.amount!='—'):
-                        self.refresh=None
-                        self.output=replace(self.output,stage='上一帧',action='')
-                    else:
-                        self.refresh=None
-                        self.output=Display('等待拍卖画面')
+                    self.output=self.feed(frame)
                     stamp_used=stamp
         except Exception as e:self.output=Display('读取已停止',note=str(e)[:120])
         finally:
@@ -1196,6 +1729,23 @@ class Panel:
             menu.add_command(label=name,command=lambda e=entry:self.choose_room(e))
         picker.configure(menu=menu);picker.pack(side='left',padx=6)
         self.picker=picker
+        red_bar=tk.Frame(body,bg=hud.BG)
+        red_bar.pack(fill='x',pady=(3,0))
+        self.red_bar=red_bar
+        tk.Label(red_bar,text='本局红件数',bg=hud.BG,fg=hud.TEXT,font=(hud.UI,10)).pack(side='left',padx=(0,4))
+        self.red_buttons={}
+        for n in (None,0,1,2):
+            btn=tk.Button(red_bar,text='自动' if n is None else str(n),width=4,bd=0,
+                          cursor='hand2',command=lambda value=n:self.select_red(value))
+            btn.pack(side='left',padx=1);self.red_buttons[n]=btn
+        self.red_input=tk.Entry(red_bar,width=4,justify='center')
+        self.red_input.pack(side='left',padx=(7,1))
+        self.red_input.bind('<Return>',self.apply_red_input)
+        self.red_input.bind('<FocusIn>',lambda e:self.red_input.select_range(0,'end'))
+        tk.Button(red_bar,text='应用',bd=0,cursor='hand2',command=self.apply_red_input).pack(side='left')
+        self.red_error=self.label(red_bar,hud.RARITY['Z'],9)
+        self.red_error.pack(side='left',padx=4)
+        self.last_red=object()
         self.review_button=tk.Button(body,text='上局结算',command=self.toggle_review,font=(hud.UI,11,'bold'),
                                      bg=hud.EDGE,fg=hud.TEXT,activebackground=hud.MUTED,activeforeground=hud.INK,
                                      bd=0,pady=5,cursor='hand2',takefocus=True)
@@ -1222,7 +1772,9 @@ class Panel:
         self.mean_number=self.label(self.mean_line,hud.LIME,17)
         self.mean_number.config(font=(hud.NUM,18,'bold'))
         self.mean_number.pack(side='left',padx=(6,0))
+        self.accuracy=self.label(self.totals,hud.LIME,11)
         self.reliability=self.label(self.totals,hud.TEXT,10)
+        self.case_table=RedCaseTable(self.totals)
         self.other_bands=self.label(self.totals,hud.MUTED,9)
         self.band_font=font.Font(font=self.other_bands['font'])
         self.price_font=font.Font(family=hud.NUM,size=20,weight='bold')
@@ -1240,7 +1792,21 @@ class Panel:
             price.grid(row=i,column=1,sticky='e',padx=(0,6))
             reason.grid(row=i,column=2,sticky='w')
             self.shop_labels.append((title,price,reason))
-        self.space=self.label(body,hud.MUTED,9);self.space.pack(fill='x')
+        self.space_box=tk.Frame(body,bg=hud.BG)
+        self.space=self.label(self.space_box,hud.MUTED,9);self.space.pack(fill='x')
+        self.cell_bar=tk.Frame(self.space_box,bg=hud.BG)
+        self.cell_input=tk.Entry(self.cell_bar,width=4,justify='center')
+        self.cell_input.pack(side='left',padx=(0,3))
+        self.cell_input.bind('<Return>',self.confirm_cells)
+        self.cell_input.bind('<FocusIn>',lambda event:self.cell_input.select_range(0,'end'))
+        self.cell_confirm=tk.Button(self.cell_bar,text='格子数已确定',command=self.confirm_cells,
+                                    bg=hud.PANEL,fg=hud.TEXT,bd=0,padx=5,cursor='hand2')
+        self.cell_confirm.pack(side='left')
+        self.cell_auto=tk.Button(self.cell_bar,text='恢复自动',command=lambda:self.select_cells(None),
+                                 bg=hud.PANEL,fg=hud.TEXT,bd=0,padx=5,cursor='hand2')
+        self.cell_error=self.label(self.cell_bar,hud.RARITY['Z'],9)
+        self.cell_error.pack(side='right')
+        self.cell_seed=self.last_cell_controls=None
         self.valuable_labels={g:self.label(body,hud.RARITY[g],10) for g in ('Z','S')}
         self.details=tk.Frame(body,bg=hud.BG)
         self.evidence=self.label(self.details,hud.MUTED,9);self.evidence.pack(fill='x')
@@ -1306,6 +1872,66 @@ class Panel:
         self.move_transparency(event)
         self.root.after_idle(self.backdrop.save)
         return 'break'
+    def select_red(self,value):
+        self.red_error.configure(text='')
+        if self.reader.manual_red!=value:
+            self.reader.manual_red=value
+            self.reader.settings_edit.set()
+        self.red_input.delete(0,'end')
+        if value is not None and value>2:self.red_input.insert(0,str(value))
+        self.render()
+
+    def apply_red_input(self,event=None):
+        text=self.red_input.get().strip()
+        if not text:self.select_red(None)
+        elif text.isdecimal() and len(text)<=3 and int(text)<=144:self.select_red(int(text))
+        else:self.red_error.configure(text='请输入 0～144')
+        return 'break'
+
+    def select_cells(self,count):
+        self.reader.manual_cells=count
+        self.reader.settings_edit.set()
+        self.cell_input.delete(0,'end')
+        self.cell_seed=self.last_cell_controls=None
+        self.cell_error.configure(text='')
+        self.render()
+
+    def confirm_cells(self,event=None):
+        choices=self.last.cell_counts if self.last and not self.review_mode else ()
+        if not choices:return 'break'
+        text=self.cell_input.get().strip()
+        if len(text)<=3 and text.isdecimal() and int(text) in choices:
+            self.select_cells(int(text))
+        else:
+            self.cell_error.configure(text=f'可选 {table_span(choices[0],choices[-1])} 格' if len(choices)==choices[-1]-choices[0]+1 else '该格数不符合线索')
+        return 'break'
+
+    def show_cell_controls(self,view):
+        selected=self.reader.manual_cells
+        visible=bool(not self.review_mode and view.stage!='结算' and (view.cell_counts or selected is not None and view.space))
+        controls=(visible,view.cell_counts,view.suggested_cells,selected)
+        if controls==self.last_cell_controls:return
+        self.last_cell_controls=controls
+        if not visible:
+            self.cell_bar.pack_forget()
+            self.cell_input.delete(0,'end')
+            self.cell_error.configure(text='')
+            self.cell_seed=None
+            return
+        self.cell_bar.pack(fill='x',pady=(2,0))
+        seed=selected if selected is not None else view.suggested_cells
+        value=self.cell_input.get()
+        if self.cell_seed!=seed and (self.cell_seed is None or value==str(self.cell_seed)):
+            self.cell_input.delete(0,'end')
+            self.cell_input.insert(0,str(seed))
+            self.cell_error.configure(text='')
+        self.cell_seed=seed
+        locked=selected in view.cell_counts
+        self.cell_confirm.configure(state='normal' if view.cell_counts else 'disabled',
+                                    bg=hud.LIME if locked else hud.PANEL,fg=hud.INK if locked else hud.TEXT)
+        if selected is None:self.cell_auto.pack_forget()
+        elif not self.cell_auto.winfo_manager():self.cell_auto.pack(side='left',after=self.cell_confirm,padx=3)
+
     def choose_room(self,entry):
         self.reader.room_choice=entry
         self.room_name.set(ROOMS[entry][0] if entry else '自动选场')
@@ -1359,11 +1985,7 @@ class Panel:
         headline=v.amount
         caption=v.caption
         expected_label,expected=v.expectation_label,v.expectation_amount
-        if v.bands and v.caption=='预计藏品总值 · 期望':
-            label,pct=v.bands[0]
-            headline=f'{label}　{pct}'
-            caption='预计藏品总值 · 最可能区间'
-            expected_label,expected='期望总值',v.amount
+        if v.caption=='预计藏品总值 · 期望':caption='预测期望'
         if v.price_delta:
             self.price_delta.config(text=f'实价差 {v.price_delta}')
             self.price_delta.pack(fill='x',after=self.amount)
@@ -1390,7 +2012,10 @@ class Panel:
             if v.caption=='藏品总值' or v.reliability_source=='线索已确定':pct='100%'
             elif v.reliability_pct>=99.95:pct='≥99.9%'
             label=v.reliability_source or '原模型估计'
-            reliability=f'{label} · 实价落在期望值 ±{v.reliability_tolerance_pct}% 内的概率 {pct}'
+            basis='中点' if v.caption=='参考区间中点' else '期望'
+            timing='拍前' if v.stage=='结算' else '当前'
+            reliability=f'{timing}命中概率 {pct}　·　{basis} ±{v.reliability_tolerance_pct}%　·　{label}'
+            if v.hit_window:reliability+=f'　（{span(v.hit_window)}）'
         elif v.reliability_source=='等待读取盘面':
             reliability='已保留本局线索，等待读取盘面后计算概率'
         elif v.reliability_source in ('本盘组合计算中','本盘组合已结算','本盘推演中断'):
@@ -1410,13 +2035,22 @@ class Panel:
             reliability='有效估值样本不足，暂不显示概率'
         else:
             reliability=''
+        if v.red_info:reliability+='\n'+v.red_info
+        if v.risk_notice:reliability+='\n'+v.risk_notice
         if reliability:
             self.reliability.config(text=reliability,wraplength=self.width-30)
             self.reliability.pack(fill='x',after=self.mean_line if expected else self.amount)
         else:self.reliability.pack_forget()
-        if len(v.bands)>1:
+        if v.stage=='结算' and v.price_delta:
+            accuracy=f'{v.accuracy_pct:.1f}%' if v.accuracy_pct is not None else '无法计算（实价为 0）'
+            self.accuracy.configure(text='结算准确度　'+accuracy)
+            self.accuracy.pack(fill='x',after=self.price_delta)
+        else:self.accuracy.pack_forget()
+        self.case_table.show(v.red_cases,v.stage=='结算')
+        other_bands=v.bands[:5]
+        if other_bands:
             lines=['']
-            for label,pct in v.bands[1:5]:
+            for label,pct in other_bands:
                 piece=f'{label} {pct}'
                 joined=f'{lines[-1]}　　{piece}' if lines[-1] else piece
                 if lines[-1] and self.band_font.measure(joined)>self.width-30:lines.append(piece)
@@ -1448,6 +2082,16 @@ class Panel:
             title='最近已读结算' if self.review_mode=='结算' else '最近终拍暂存'
             self.page_number.config(text=self.reader.replay_error or (f'{title}　{self.review_index+1}/{len(self.review_pages)}' if self.review_pages else title))
         else:v=self.reader.output.at_time(time.monotonic())
+        if self.review_mode or v.stage=='结算':self.red_bar.pack_forget()
+        elif not self.red_bar.winfo_manager():self.red_bar.pack(fill='x',before=self.review_button,pady=(3,0))
+        selected=self.reader.manual_red
+        if self.last_red!=selected:
+            for n,btn in self.red_buttons.items():
+                btn.configure(bg=hud.LIME if n==selected else hud.PANEL,fg=hud.INK if n==selected else hud.TEXT)
+            if selected is None:
+                self.red_input.delete(0,'end');self.red_error.configure(text='')
+            self.last_red=selected
+        self.show_cell_controls(v)
         if self.last!=v:
             self.last=v
             forecast=self.reader.forecast
@@ -1479,9 +2123,9 @@ class Panel:
                 else:label.pack_forget()
             if v.space:
                 self.space.config(text=v.space,wraplength=self.width-25)
-                if not self.space.winfo_manager():self.space.pack(fill='x',before=tail)
-                tail=self.space
-            else:self.space.pack_forget()
+                if not self.space_box.winfo_manager():self.space_box.pack(fill='x',before=tail)
+                tail=self.space_box
+            else:self.space_box.pack_forget()
             if v.cards and self.show_clues.get():
                 if not self.shop.winfo_manager():self.shop.pack(fill='x',before=tail)
                 for i,(title,price,reason) in enumerate(self.shop_labels):

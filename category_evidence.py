@@ -54,6 +54,7 @@ def catalog_categories(w,h,q,item_id):
 class CategoryReveals:
     def __init__(self):
         self.promised={}
+        self.clued_categories=set()
         self.category_outlines=set()
         self.placements={}
         self.last_messages=set()
@@ -101,6 +102,9 @@ class CategoryReveals:
                 if '品质' in attrs:self.role_reveal(role,turn,cat,{'轮廓'})
         texts=set(frame.get('skill_text',()))|set(frame.get('confirmed_text',()))
         messages=(self.last_messages & texts)|set(frame.get('confirmed_reveals',()))|set(frame.get('awarded_reveals',()))
+        # Only delivered receipts/reveals are in messages. A shop offer by
+        # itself supplies no information about the category it advertises.
+        self.clued_categories.update(cat for cat in CATEGORIES if any(cat in text for text in messages))
         acquired=[]
         record_order=frame.get('skill_text',()) if stage=='线索记录' else ()
         for text in sorted(messages,key=lambda t:(t in record_order,-record_order.index(t) if t in record_order else 0,t)):

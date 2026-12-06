@@ -10,4 +10,9 @@ a=Analysis(['auction_calculator.py'],
 def files(rows):
     return [r for r in rows if not Path(r[0]).name.lower().startswith('opencv_videoio_ffmpeg')]
 pyz=PYZ(a.pure)
-exe=EXE(pyz,a.scripts,files(a.binaries),files(a.datas),[],name='拍卖计算器',console=False,upx=False)
+def build_exe(scripts,name):
+    return EXE(pyz,scripts,files(a.binaries),files(a.datas),[],name=name,console=False,upx=False)
+
+exe=build_exe(a.scripts,'拍卖计算器')
+compat_hook=('compat_capture',str(Path(SPECPATH)/'compat_capture.py'),'PYSOURCE')
+compat=build_exe([*a.scripts[:-1],compat_hook,a.scripts[-1]],'拍卖计算器-兼容版')

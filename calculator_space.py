@@ -8,8 +8,19 @@ from clue_rules import CATEGORIES, GRADES
 
 ITEMS=json.loads((Path(__file__).with_name('auction-data-3.4.json')).read_bytes())['items']
 SHAPES=tuple(sorted({(a['w'],a['h']) for a in ITEMS}))
-Layout=namedtuple('Layout','used free_caps features right_edges outer_edges dark_tail turn free_grades closed_suffix draws covered_count anchors',defaults=(0,0,(),-1,0,None,()))
+Layout=namedtuple('Layout','used free_caps features right_edges outer_edges dark_tail turn free_grades closed_suffix draws covered_count anchors candidate_footprint bottom_history',defaults=(0,0,(),-1,0,None,(),(),()))
 DEFAULT_EMPTY_CELLS=3*12
+
+
+def row_mask(widths):
+    return sum(((1<<int(w))-1)<<(12*y) for y,w in enumerate(widths))
+
+
+def bottom_empty_weight(occupied,history):
+    # Per 12 cell-rounds of contrary evidence, halve the relative weight.
+    # A dark cell observed in only one round contributes zero repeats.
+    repeats=sum(n for bit,n in history if occupied & (1<<bit))
+    return 2.**(-repeats/12)
 
 
 def outer_edges(right_edges):
@@ -220,16 +231,18 @@ def layout(marks,rows):
 
 
 @lru_cache(maxsize=32)
-def covered_layouts(anchors,shapes,rows):
+def covered_layouts(anchors,shapes,rows,floors=(),widths=(),history=()):
     """Enumerate complete left-packed arrangements for a fully located board."""
     def rectangle(x,y,w,h):
         return sum(((1<<w)-1)<<(12*j+x) for j in range(y,y+h))
+    domain=sum(((1<<w)-1)<<(12*y) for y,w in enumerate(widths or (12,)*rows))
+    required=sum(((1<<w)-1)<<(12*y) for y,w in enumerate(floors))
     occupied=0
     unknown=[]
     for i,(x,y,w,h) in enumerate(anchors):
         if not (1<=x<=12 and 1<=y<=rows and x+(w or 1)<=13 and y+(h or 1)<=rows+1):return ()
         mask=rectangle(x-1,y-1,w or 1,h or 1)
-        if mask & occupied:return ()
+        if mask & occupied or mask & ~domain:return ()
         occupied|=mask
         if not w:unknown.append(i)
     options={}
@@ -241,7 +254,7 @@ def covered_layouts(anchors,shapes,rows):
             for left in range(max(0,x-w),min(x,13-w)):
                 for top in range(max(0,y-h),min(y,rows+1-h)):
                     mask=rectangle(left,top,w,h)^anchor
-                    if not (mask & occupied):options[i].append((i,mask,w,h))
+                    if not (mask & (occupied|~domain)):options[i].append((i,mask,w,h))
     selected=[(w,h) for _,_,w,h in anchors]
     layouts={}
     visits=0
@@ -249,14 +262,14 @@ def covered_layouts(anchors,shapes,rows):
         nonlocal visits
         visits+=1
         if visits>4096:return
-        needed=0
+        needed=required & ~filled
         for y in range(rows):
             row=(filled>>(12*y))&4095
             needed|=(((1<<row.bit_length())-1)^row)<<(12*y)
         if not slots:
             if not needed:
                 key=(tuple(selected),(filled.bit_length()+11)//12)
-                layouts[key]=layouts.get(key,0)+1
+                layouts[key]=layouts.get(key,0)+bottom_empty_weight(filled,history)
             return
         available=[[p for p in options[i] if not (p[1] & filled)] for i in slots]
         best=min(available,key=len)

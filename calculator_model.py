@@ -12,9 +12,9 @@ from clue_context import known_state, role_covers, miyabi_reveal_turn, regress, 
 from clue_prices import covered
 from clue_rules import GRADES, CATEGORIES, rule, reveals_more, personal_exhausted, novelty
 from clue_sequence import sequence_returns,family
-from calculator_rooms import ROOMS,USUAL_TOP,tail_weight
+from calculator_rooms import ROOMS,USUAL_TOP,tail_weight,red_count_weight
 from calculator_trials import compatible_trials,partial_trials,board_profiles,receipt_candidates,counted_price_trials
-from calculator_space import DEFAULT_EMPTY_CELLS,SHAPES,Layout,layout,candidate_indices,weighted_item_value,closed_last_rows,pocket_items,covered_layouts
+from calculator_space import DEFAULT_EMPTY_CELLS,SHAPES,Layout,layout,candidate_indices,weighted_item_value,closed_last_rows,pocket_items,covered_layouts,bottom_empty_weight,row_mask
 from auction_policy import price_grid
 
 ROOT=Path(__file__).resolve().parent
@@ -26,6 +26,7 @@ GRADE_MAX={g:max(a['price'] for a in ITEMS if a['q']==g) for g in GRADES}
 FORECAST_TOLERANCE_PCT=10
 RICH_ROOM_ENTRY=100_000
 LOW_GOLD_BANK='100000-low-gold'
+SMALL_PURPLE_INDUSTRIAL='工业物资（1～2 格紫色）'
 
 
 @lru_cache(maxsize=1024)
@@ -120,16 +121,22 @@ def model_file(entry):
     return ROOT/filename
 
 
-@lru_cache(maxsize=4)
+@lru_cache(maxsize=5)
 def catalog_weights(entry):
     with np.load(model_file(entry)) as z:
-        return z['item_weight']
+        weights = z['item_weight'].copy()
+    for grade in ('S', 'Z'):
+        indices = np.array([i for i, item in enumerate(ITEMS) if item['q'] == grade])
+        prices = np.array([ITEMS[i]['price'] for i in indices])
+        weights[indices[prices >= np.quantile(prices, .75)]] *= 1.20
+    return weights
 
 
-@lru_cache(maxsize=4)
+@lru_cache(maxsize=5)
 def bank(entry=0):
     with np.load(model_file(entry)) as z:
-        model={k:z[k] for k in z.files if not k.startswith('coef')}
+        model={k:z[k] for k in z.files if k!='item_weight' and not k.startswith('coef')}
+    model['item_weight'] = catalog_weights(entry)
     for kind in ('件数','占格'):
         model['金红/'+kind]=model['S/'+kind]+model['Z/'+kind]
     return model
@@ -246,7 +253,9 @@ def bounds(tiles,constraints,rows,free_caps=(),require_lower_grade=False,remaini
     lp.setOptionValue('output_flag',False);lp.setOptionValue('threads',1)
     objective=area if metric=='area' else p
     count_metric=isinstance(metric,tuple) and metric[:1]==('件数',)
-    if count_metric:objective=(cat[items]==metric[1]).astype(float)
+    if metric==SMALL_PURPLE_INDUSTRIAL:
+        objective=p*((cat[items]=='工业物资') & (q[items]=='A') & (area<=2))
+    elif count_metric:objective=((q if metric[1] in GRADES else cat)[items]==metric[1]).astype(float)
     elif isinstance(metric,tuple) and not isinstance(metric,PriorTarget):objective=p*np.isin(cat[items],metric)
     lp.addVars(n,np.zeros(n),np.full(n,inf));lp.changeColsCost(n,idx,objective)
     def add(lo,hi,mask,coeff=ones):
@@ -470,7 +479,7 @@ class WarehouseState(NamedTuple):
     entry: int
 
 
-def state_for(stats,marks,rows,reference=None,entry=0,dark_tail=0,turn=0,role='',dark_cells=(),draws=0,covered_count=None):
+def state_for(stats,marks,rows,reference=None,entry=0,dark_tail=0,turn=0,role='',dark_cells=(),draws=0,covered_count=None,bottom_history=()):
     own=lambda r:r.get('owner','1P') in ('1P','公共')
     stats=[s for s in stats if own(s)]
     marks=[resolve_outline_grade(m) for m in marks if own(m)]
@@ -480,7 +489,7 @@ def state_for(stats,marks,rows,reference=None,entry=0,dark_tail=0,turn=0,role=''
     space=layout(marks,rows)
     if space:
         positions=sorted((tile_key(m),m['x'],m['y']) for m in marks)
-        space=space._replace(anchors=tuple((x,y,t[0],t[1]) for t,x,y in positions))
+        space=space._replace(anchors=tuple((x,y,t[0],t[1]) for t,x,y in positions),bottom_history=bottom_history)
     if space and (draws or covered_count is not None):
         space=space._replace(draws=draws,covered_count=covered_count if covered_count==len(tiles) else None)
     if space and 0<dark_tail<rows and space.right_edges[-dark_tail-1] and not any(space.right_edges[-dark_tail:]):
@@ -497,6 +506,36 @@ def state_for(stats,marks,rows,reference=None,entry=0,dark_tail=0,turn=0,role=''
             if feasible and feasible!=(lo,hi):tightened.append((key,*feasible))
     if tightened:facts=counted_averages((*facts,*tightened))
     return WarehouseState(tiles,facts,floors,rows,tuple(reference) if reference else None,space,turn or 0,entry)
+
+
+@lru_cache(maxsize=192)
+def packing_footprint(state):
+    """Visual minimum and candidate maximum for each row of the physical board."""
+    full=(12,)*(state.rows or 0)
+    space=state.space
+    if not space:return (0,)*len(full),full
+    if space.candidate_footprint:return space.candidate_footprint
+    seen=space.right_edges
+    bottom=next((row for row in range(len(seen),0,-1) if seen[row-1]),0)
+    if not bottom:return seen,full
+    # Count full rows above the deepest visible item, then its row's left prefix.
+    # Keep this packing assumption separate from the cells actually observed.
+    candidate=(12,)*(bottom-1)+seen[bottom-1:]
+    dark=space.dark_tail
+    if candidate==seen and not dark:return seen,full
+    area=covered_area(state) or bounds(state.tiles,with_outlines(state.facts,space),state.rows,space.free_caps,metric='area')
+    if not area:return seen,full
+    pairs=grid_totals(state)
+    admissible={n for n,_ in pairs} if pairs is not None else range(area[0],area[1]+1)
+    def fits(low,high):
+        return any(low<=n<=high for n in admissible)
+    floors=candidate if fits(sum(candidate),sum(full)) else seen
+    caps=full
+    for n in range(dark,0,-1):
+        if fits(sum(floors),12*(len(full)-n)):
+            caps=full[:-n]+(0,)*n
+            break
+    return floors,caps
 
 
 def weighted_quantiles(v,w,quantiles):
@@ -970,7 +1009,8 @@ def located_price_samples(state):
             groups={}
             for i in pool:groups.setdefault((ITEMS[i]['w'],ITEMS[i]['h']),[]).append(i)
             by_shape.append(groups)
-        layouts=covered_layouts(space.anchors,tuple(tuple(sorted(g)) for g in by_shape),rows)
+        domain=packing_footprint(state)
+        layouts=covered_layouts(space.anchors,tuple(tuple(sorted(g)) for g in by_shape),rows,*domain,space.bottom_history)
         area_range=covered_area(state)
         if area_range is None and ('全部/件数',len(tiles),len(tiles)) in facts:
             area_range=bounds(tiles,with_outlines(facts,space),rows,space.free_caps,metric='area')
@@ -1007,7 +1047,8 @@ def located_price_samples(state):
     if reference and total.max()>=reference[0]:valid &= total>=reference[0]
     if valid.sum()<16:return None
     total=total[valid]
-    weights=np.full(total.size,1/total.size)
+    weights=red_count_weight((np.asarray([i['q']=='Z' for i in ITEMS])[picks[:,valid]]).sum(axis=0))
+    weights/=weights.sum()
     if entry==RICH_ROOM_ENTRY:
         feasible=bounds(tiles,with_outlines(facts,space),state[3],space.free_caps)
         weights=final_value_weights(total,weights,max(confirmed_value(tiles,facts),feasible[0] if feasible else 0))
@@ -1087,7 +1128,7 @@ def comparable_price_samples(state):
         if limits[1] is not None:valid &= predicted<=limits[1]
         if reference and (limits[1] is None or reference[0]<=limits[1]):
             valid &= predicted>=reference[0]
-    kept=w[valid]
+    kept=w[valid]*red_count_weight(model['Z/件数'][ix[valid]])
     if not kept.size or kept.sum()**2<16*(kept@kept):return None
     values=predicted[valid]
     if entry==RICH_ROOM_ENTRY:
@@ -1097,20 +1138,89 @@ def comparable_price_samples(state):
     return values,weights,ix[valid]
 
 
+@lru_cache(maxsize=128)
+def red_count_bounds(state):
+    if not state.space:return None
+    facts=with_outlines(state.facts,state.space)
+    if state.space.covered_count is not None:
+        n=state.space.covered_count
+        facts=(*facts,('全部/件数',n,n))
+    return bounds(state.tiles,facts,state.rows,state.space.free_caps,metric=('件数','Z'))
+
+
+@lru_cache(maxsize=192)
+def with_red_count(state,count):
+    limits=red_count_bounds(state)
+    if not limits or count<limits[0] or count>limits[1]:return None
+    if limits[0]==limits[1]:return state
+    facts=tuple(f for f in state.facts if f[0]!='Z/件数')+(('Z/件数',count,count),)
+    # A hypothetical red count must use the same candidate cells as the
+    # observed board; it cannot open additional rows for its own estimate.
+    space=state.space
+    if space:space=space._replace(candidate_footprint=packing_footprint(state))
+    return state._replace(facts=facts,space=space)
+
+
+@lru_cache(maxsize=96)
+def occupied_cell_options(state):
+    if not state.space or not (state.tiles or state.facts):return ()
+    area=covered_area(state) if state.space.covered_count is not None else bounds(
+        state.tiles,with_outlines(state.facts,state.space),state.rows,state.space.free_caps,metric='area')
+    if not area:return ()
+    lo=max(1,sum(state.space.right_edges),math.ceil(area[0]))
+    hi=min(12*state.rows,math.floor(area[1]))
+    pairs=grid_totals(state)
+    if pairs is not None:return tuple(sorted({n for n,_ in pairs if lo<=n<=hi}))
+    return tuple(range(lo,hi+1))
+
+
+@lru_cache(maxsize=96)
+def with_occupied_cells(state,count):
+    if count not in occupied_cell_options(state):return None
+    facts=counted_averages((*state.facts,('全部/占格',count,count)))
+    return state._replace(facts=facts)
+
+
 @lru_cache(maxsize=48)
 def quick_board_value(state):
-    if not state.space or not state.tiles:return None
+    if not state.space or not (state.tiles or state.facts):return None
     facts=with_outlines(state.facts,state.space)
     if state.space.covered_count is not None:
         facts=(*facts,('全部/件数',state.space.covered_count,state.space.covered_count))
     caps=state.space.free_caps
     area=bounds(state.tiles,facts,state.rows,caps,metric='area')
     if not area:return None
-    profiles=board_profiles(state.space.right_edges,area,64,np.random.default_rng(30279))
+    floors,widths=packing_footprint(state)
+    profiles=board_profiles(floors,area,64,np.random.default_rng(30279),widths)
+    if floors!=state.space.right_edges or widths[-1]==0:facts=(*facts,('全部/轮廓占格',sum(floors),sum(widths)))
     if not len(profiles):return None
-    target=PriorTarget(sample_key(state),float(profiles.sum(axis=1).mean()),tuple(room_count_limits(state)))
+    weights=[bottom_empty_weight(row_mask(profile),state.space.bottom_history) for profile in profiles] if state.space.bottom_history else None
+    target=PriorTarget(sample_key(state),float(np.average(profiles.sum(axis=1),weights=weights)),tuple(room_count_limits(state)))
     result=bounds(state.tiles,facts,state.rows,caps,metric=target)
     return round(sum(result)/100)*50 if result else None
+
+
+@lru_cache(maxsize=64)
+def category_value_spans(state):
+    """Widths of the two category subtotals allowed by the current observations."""
+    facts=with_outlines(state.facts,state.space)
+    if state.space and state.space.covered_count is not None:
+        n=state.space.covered_count
+        facts=(*facts,('全部/件数',n,n))
+    known=exact_subtotals(facts)
+    widths=[]
+    for category in ('音像文件','收藏纪念'):
+        if category in known or (category+'/件数',0,0) in facts:
+            widths.append((category,0))
+            continue
+        band=bounds(state.tiles,facts,state.rows,state.space.free_caps if state.space else (),metric=(category,))
+        widths.append((category,band[1]-band[0] if band and band[1] is not None else math.inf))
+    # Once the industrial subtotal is fixed, its internal mix cannot move the box total.
+    if '工业物资' not in known and ('工业物资/件数',0,0) not in facts:
+        band=bounds(state.tiles,facts,state.rows,state.space.free_caps if state.space else (),metric=SMALL_PURPLE_INDUSTRIAL)
+        if band:
+            widths.append((SMALL_PURPLE_INDUSTRIAL,band[1]-band[0] if band[1] is not None else math.inf))
+    return tuple(widths)
 
 
 @lru_cache(maxsize=64)
@@ -1136,6 +1246,22 @@ def grid_totals(state):
             if total>=prices[0] and (prices[1] is None or total<=prices[1]):
                 pairs.append((cells,total))
     return tuple(pairs)
+
+
+def grid_candidate_weights(state,pairs):
+    floors,widths=packing_footprint(state)
+    lower,upper=sum(floors),sum(widths)
+    selected=[(n,v) for n,v in pairs if lower<=n<=upper] or pairs
+    history=state.space.bottom_history if state.space else ()
+    mass=np.ones(len(selected))
+    if history:
+        rng=np.random.default_rng(9327)
+        for i,(n,_) in enumerate(selected):
+            profiles=board_profiles(floors,(n,n),24,rng,widths)
+            if len(profiles):mass[i]=np.mean([bottom_empty_weight(row_mask(p),history) for p in profiles])
+    values,indices=np.unique([v for _,v in selected],return_inverse=True)
+    mass=np.bincount(indices,weights=mass)
+    return values,mass/mass.sum()
 
 
 @lru_cache(maxsize=48)
@@ -1171,6 +1297,56 @@ class PriceDistribution:
     reliability_pct: float|None=None
     effective_samples: float|None=None
     reliability_source: str=''
+
+
+class BoardHit(NamedTuple):
+    mean: int
+    support: tuple
+    pct: float
+    source: str
+
+    @property
+    def window(self):
+        return expectation_window(self.mean)
+
+
+def expectation_window(mean):
+    return ((mean * (100 - FORECAST_TOLERANCE_PCT) + 99) // 100,
+            mean * (100 + FORECAST_TOLERANCE_PCT) // 100)
+
+
+def board_hit_estimate(limits, reference, pairs=None, mean=None):
+    """Equal candidate totals or equal 50-coin ticks, without historical cases or simulation weights."""
+    if pairs is not None:
+        if not pairs:
+            return None
+        values = sorted({int(value) for _, value in pairs})
+        if mean is None:
+            mean = round(sum(values) / len(values))
+        left, right = expectation_window(mean)
+        hits = sum(left <= value <= right for value in values)
+        return BoardHit(mean, (values[0], values[-1]), 100 * hits / len(values),
+                        '线索已确定' if hits == len(values) else '候选总价等权粗估')
+
+    low, high = limits or (0, None)
+    tick = 50
+    if reference:
+        start = max(low, reference[0])
+        end = min(high, reference[1]) if high is not None else reference[1]
+        if (start + tick - 1) // tick <= end // tick:
+            low, high = start, end
+    if high is None:
+        return None
+    first, last = (int(low) + tick - 1) // tick, int(high) // tick
+    if first > last:
+        return None
+    if mean is None:
+        mean = (first + last) * tick // 2
+    left, right = expectation_window(mean)
+    hits = max(0, min(last, right // tick) - max(first, (left + tick - 1) // tick) + 1)
+    proven = limits and limits[1] is not None and left <= limits[0] <= limits[1] <= right
+    return BoardHit(mean, (first * tick, last * tick), 100 * hits / (last - first + 1),
+                    '线索已确定' if proven else '盘面区间等权粗估')
 
 
 @lru_cache(maxsize=32)
@@ -1245,7 +1421,7 @@ def simulate_board(state,conditional,control=None):
             w=final_value_weights(values,w,confirmed) if entry==RICH_ROOM_ENTRY else w/w.sum()
             control.publish((values,w,None))
         exact=counted_price_trials(space.anchors,pools,hidden,facts,rows,n-len(tiles),area,
-                                   item_weights,room_count_limits(state),control=control,
+                                   item_weights,room_count_limits(state),domain=packing_footprint(state),history=space.bottom_history,control=control,
                                    progress=publish_counted if control else None)
         if exact is not None:
             values,mass=exact
@@ -1267,12 +1443,13 @@ def simulate_board(state,conditional,control=None):
             strategy=(1,2,0)[attempt%3] if has_price else 0
         else:strategy=int(attempt>=2)+int(attempt>=4)
         if state.turn>=2:
-            row_ends=board_profiles(space.right_edges,area,batch_size,rng)
+            floors,widths=packing_footprint(state)
+            row_ends=board_profiles(floors,area,batch_size,rng,widths)
         else:
             donors=rng.choice(profiles,batch_size,p=profile_weights)
             row_ends=model['occupied_rows'][donors,:rows]
         trials=partial_trials(space.anchors,pools,hidden,facts,row_ends,
-                              item_weights,room_count_limits(state),conditional=conditional,seed=43081+attempt,
+                              item_weights,room_count_limits(state),conditional=conditional,domain=packing_footprint(state),history=space.bottom_history,seed=43081+attempt,
                               board_only=state.turn>=2,subtotals=strategy if state.turn>=2 else 0,control=control,
                               on_first=publish_first if control and not accepted else None)
         if trials is None:continue
@@ -1335,6 +1512,18 @@ def price_bins(values,weights):
     return tuple(((first+i)*width,(first+i+1)*width,float(p)) for i,p in enumerate(100*mass/mass.sum()))
 
 
+def current_distribution(values, mass, source):
+    """Use the same normalized outcome weights for the mean, bands and hit window."""
+    mass = np.asarray(mass, dtype=float)
+    mass = mass / mass.sum()
+    values = np.asarray(values)
+    mean = round(float(mass @ values))
+    left, right = expectation_window(mean)
+    pct = float(100 * mass[(values>=left) & (values<=right)].sum())
+    bins = price_bins(values, mass)
+    return PriceDistribution(mean,bins,pct,reliability_source=source)
+
+
 def summarize_trials(trials,limits):
     values,weights,batches=trials
     mass=np.bincount(batches,weights=weights) if batches is not None else weights
@@ -1344,11 +1533,9 @@ def summarize_trials(trials,limits):
     low,high=weighted_quantiles(values,weights,[.1,.9])
     band=(int(np.floor(low/50))*50,int(np.ceil(high/50))*50)
     mean=round(float(weights@values))
-    pct=trial_hit_rate(trials,mean)
-    source='本盘模拟'
-    if limits[1] is not None and mean*.9<=limits[0]<=limits[1]<=mean*1.1:
-        pct=100.;source='线索已确定'
-    return band,PriceDistribution(mean,price_bins(values,weights),pct,effective,source),effective
+    hit=board_hit_estimate(limits,None,mean=mean)
+    return band,PriceDistribution(mean,price_bins(values,weights),hit.pct if hit else None,effective,
+                                  hit.source if hit else ''),effective
 
 
 @lru_cache(maxsize=48)
@@ -1365,32 +1552,7 @@ def price_distribution(state,prior_only=False):
     samples=comparable_price_samples(state) if prior_only else price_samples(state)
     if samples is None:return None
     values,weights,_=samples
-    bins=price_bins(values,weights)
-    mean=round(float(weights@values))
-    lower=mean*(100-FORECAST_TOLERANCE_PCT)/100
-    upper=mean*(100+FORECAST_TOLERANCE_PCT)/100
-    within=(values>=lower)&(values<=upper)
-    reliability_pct=float(np.clip(100*weights[within].sum()/weights.sum(),0,100))
-    effective=float(weights.sum()**2/(weights@weights))
-    from_live=state.turn>=2 or (samples[2] is None and located_price_samples(state) is None)
-    if from_live and not prior_only:
-        live=live_price_samples(state,conditional=True)
-        if live is not None and live[2] is not None:
-            grouped=np.bincount(live[2],weights=weights)
-            effective=1/float(grouped@grouped)
-    # A handful of equivalent draws in the smaller tail cannot resolve a
-    # near-certain percentage. An exact catalog total returns above.
-    tail=min(reliability_pct,100-reliability_pct)
-    if tail<5 and tail*effective/100<3:
-        if limits and limits[1] is not None and lower<=limits[0]<=limits[1]<=upper:reliability_pct=100.
-        else:reliability_pct=None
-    if limits and limits[1] is not None and lower<=limits[0]<=limits[1]<=upper:
-        return PriceDistribution(mean,bins,100.,effective,'线索已确定')
-    live_pct=None if prior_only else simulated_hit_rate(state,mean)
-    if live_pct is not None:return PriceDistribution(mean,bins,live_pct,effective,'本盘模拟')
-    if from_live:return PriceDistribution(mean,bins,None,effective,'本盘模拟')
-    source='相近盘面估计' if tiles or facts else '先验估计'
-    return PriceDistribution(mean,bins,reliability_pct,effective,source)
+    return current_distribution(values,weights,'首轮盘面推估' if state.turn<2 else '本盘组合推演')
 
 
 @lru_cache(maxsize=48)
@@ -1503,7 +1665,9 @@ def space_estimate(state,allow_located=True):
     tiles,facts,_,rows,_,space,_,entry=state
     if space is None:return None
     capacity=12*rows;unseen=capacity-space.used
-    located=located_price_samples(state) if allow_located else None
+    floors,widths=packing_footprint(state)
+    visual_tail=bool(widths[-1]==0 or floors!=space.right_edges or (floors[-1] and all(n==12 for n in floors[:-1])))
+    located=located_price_samples(state) if allow_located and not visual_tail else None
     if located is not None:
         _,weights,areas,_=located
         low,high=weighted_quantiles(areas,weights,[.1,.9])
@@ -1525,15 +1689,18 @@ def space_estimate(state,allow_located=True):
     count=forecast('件数',1);cells=forecast('占格',2)
     area=bounds(tiles,with_outlines(facts,space),rows,space.free_caps,metric='area') if tiles or facts else (1,capacity)
     if area is None:return None
+    if visual_tail:
+        area=(max(area[0],sum(floors)),min(area[1],sum(widths)))
     min_empty=capacity-area[1];max_empty=capacity-area[0]
-    tail=tail_distribution(state,allow_located)
+    tail=tail_distribution(state,allow_located) if not visual_tail else None
     if tail is not None:
         weighted_cells=tail[1]
         cells=weighted_cells
     if min_empty<=DEFAULT_EMPTY_CELLS:max_empty=min(max_empty,DEFAULT_EMPTY_CELLS)
     contour_empty=capacity-sum(space.outer_edges)
     if min_empty<=contour_empty:max_empty=min(max_empty,contour_empty)
-    empty=tuple(int(np.clip(capacity-v,min_empty,max_empty)) for v in reversed(cells))
+    # Show the geometric range when the bottom boundary is actually visible.
+    empty=(capacity-area[1],capacity-area[0]) if visual_tail else tuple(int(np.clip(capacity-v,min_empty,max_empty)) for v in reversed(cells))
     extension=0
     for tile in tiles:
         if tile[0]:continue
@@ -1857,7 +2024,7 @@ def offers_for(frame,session,state,limits,*,marks=None):
                              bonus,tuple(c for c in bought if c!=cid),known_features,revealed if e.categories else ())
         counted_category=e.scope in CATEGORIES and '件数' in group
         if counted_category and not redundant and e.measure in ('单件均价','总价'):
-            samples=price_samples(state)
+            samples=comparable_price_samples(state) if state.turn<2 else None
             _,draws=category_draws(state[0],state[1],sample_key(state))
             if samples is not None and samples[2] is not None and draws and e.scope in draws:
                 values,weights,indices=samples

@@ -71,12 +71,14 @@ class Match:
         if s['kind'] in ('最高品质单价','占格最多单价','最高品质单件占格'):k+=s['value'],
         prev=target.get(k)
         direct=('实时消息','技能记录','线索记录')
+        if prev and prev.get('source') in ('线索记录','技能记录') and s.get('source')=='实时消息':return
         if prev and prev.get('source') in direct and s.get('source')=='线索表':return
         if prev and prev.get('source')=='线索表' and 'upper' not in prev and s.get('source')=='完整轮廓':return
         if prev and prev.get('source') in direct and s.get('source')=='完整轮廓':return
-        if prev and prev.get('source') in direct and s.get('source') in direct and prev['owner']==s['owner'] and prev['value']==s['value'] and prev.get('upper')==s.get('upper') and s.get('source')!='技能记录':return
+        promoting_record=bool(prev and prev.get('source') not in ('线索记录','技能记录') and s.get('source') in ('线索记录','技能记录'))
+        if prev and not promoting_record and prev.get('source') in direct and s.get('source') in direct and prev['owner']==s['owner'] and prev['value']==s['value'] and prev.get('upper')==s.get('upper') and s.get('source')!='技能记录':return
         if prev and 'upper' not in prev and 'upper' in s:return
-        if prev and prev.get('owner')=='公共' and prev['value']==s['value'] and prev.get('upper')==s.get('upper'):return
+        if prev and not promoting_record and prev.get('owner')=='公共' and prev['value']==s['value'] and prev.get('upper')==s.get('upper'):return
         target[k]=s
 
     def begins_next_game(self,r):
@@ -84,16 +86,8 @@ class Match:
         return (turn and self.turn and turn<self.turn or turn==1 and stage=='线索购买' and
                  (self.stage in ('公共线索','线索拍卖','最终拍卖') or self.spent is not None and r['spent'] is not None and r['spent']<self.spent))
 
-    def ingest(self,r,*,restart=None):
-        turn,stage=r['turn'],r['stage']
-        if restart is None:restart=self.begins_next_game(r)
-        if restart:self.__init__(self.entry)
-        rows=r.get('rows')
-        if rows and self.row_read==rows:self.rows=rows
-        self.row_read=rows
-        if turn and turn!=self.turn:self.before_public=None
-        self.turn=turn or self.turn
-        if stage in ('公共线索','线索购买','线索拍卖','最终拍卖'):self.stage=stage
+    def observe_balances(self,r):
+        stage=r['stage']
         if r['spent'] is not None:
             if stage!='最终拍卖':
                 self.spent=r['spent']
@@ -111,6 +105,18 @@ class Match:
         if r['wallet'] is not None:
             self.wallet=r['wallet']
             if stage=='最终拍卖':self.close_wallet_read=True
+
+    def ingest(self,r,*,restart=None):
+        turn,stage=r['turn'],r['stage']
+        if restart is None:restart=self.begins_next_game(r)
+        if restart:self.__init__(self.entry)
+        rows=r.get('rows')
+        if rows and self.row_read==rows:self.rows=rows
+        self.row_read=rows
+        if turn and turn!=self.turn:self.before_public=None
+        self.turn=turn or self.turn
+        if stage in ('公共线索','线索购买','线索拍卖','最终拍卖'):self.stage=stage
+        self.observe_balances(r)
         if r['reference'] is not None:self.ref=r['reference']
         if 'manual_roles' in r:
             roles=list(r['manual_roles'])
